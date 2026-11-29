@@ -188,24 +188,18 @@ def parse_detail(vid, dom):
     }
 
 
-M3U8_RE = re.compile(r"https://lightspeed\.st/hls/[^\"\\\s]+?/(?:master|playlist)\.m3u8")
+M3U8_RE = re.compile(r'https://[a-z0-9.\-]+/[^"\\\s]*?\.m3u8[^"\\\s]*')
+TV_LINK_RE = re.compile(r"/watch/tv/(\d+)/(\d+)/(\d+)")
 
 
-def capture_m3u8(tmdb_id, max_wait=60):
-    """Render the watch page to completion, then read the NetLog for the m3u8.
-
-    Chrome only flushes the NetLog when it exits, so we must let the headless
-    run finish (that is also what worked in the manual experiments).
-    """
-    path = "/watch/movie/%s" % tmdb_id
-    prof = os.path.join(tempfile.gettempdir(), "cj-gw-profile")
+def _capture_once(rel_path, budget, max_wait, prof):
     os.makedirs(prof, exist_ok=True)
     fd, netlog = tempfile.mkstemp(prefix="cj-net-", suffix=".json")
     os.close(fd)
     cmd = [CHROME, "--headless=new", "--disable-gpu", "--no-first-run",
            "--no-default-browser-check", "--user-data-dir=" + prof,
            "--log-net-log=" + netlog, "--net-log-capture-mode=Default",
-           "--virtual-time-budget=10000", "--dump-dom", SITE + path]
+           "--virtual-time-budget=%d" % budget, "--dump-dom", SITE + rel_path]
     txt = ""
     with RUN_LOCK:
         try:
@@ -231,6 +225,24 @@ def capture_m3u8(tmdb_id, max_wait=60):
         if u.endswith("master.m3u8"):
             return u
     return urls[0]
+
+
+def capture_m3u8(rel_path, max_wait=75, budget=20000):
+    """Render one watch page to completion, then read the NetLog for the m3u8.
+
+    Chrome only flushes the NetLog when it exits, so we let the headless run
+    finish.  Movies finish around 10 s, TV episodes need ~20 s (other CDN).
+    A leftover Chrome holding the shared profile makes the run exit instantly
+    with an empty NetLog, so a failure retries once with a throw-away profile.
+    """
+    shared = os.path.join(tempfile.gettempdir(), "cj-gw-profile")
+    url = _capture_once(rel_path, budget, max_wait, shared)
+    if url:
+        return url
+    alt = os.path.join(tempfile.gettempdir(), "cj-gw-profile-%d" % os.getpid())
+    print("[play] retry with a fresh profile: %s" % alt, flush=True)
+    shutil.rmtree(alt, ignore_errors=True)
+    return _capture_once(rel_path, budget, max_wait, alt)
 
 
 # ------------------------------------------------------------------ proxying --
@@ -353,18 +365,42 @@ class Handler(BaseHTTPRequestHandler):
         try:
             with fetch(target) as r:
                 ctype = (r.headers.get("Content-Type") or "").lower()
-                if "mpegurl" in ctype or target.endswith(".m3u8"):
-                    text = proxy_playlist(target)
-                    body = text.encode("utf-8")
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/vnd.apple.mpegurl")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    if self.command != "HEAD":
-                        self.wfile.write(body)
-                    return
-                # media segment (fMP4 disguised as .png) -> serve as mp4
                 body = r.read()
+            head = body[:64]
+            # upstream disguises playlists as .jpg/.png and sends image/* types,
+            # so the only reliable signal is the body itself
+            is_playlist = ("mpegurl" in ctype) or target.split("?")[0].endswith(".m3u8") \
+                or head.lstrip()[:7] == b"#EXTM3U"
+            if is_playlist:
+                text = body.decode("utf-8", "ignore")
+                out = []
+                base = target.rsplit("/", 1)[0] + "/"
+                for line in text.splitlines():
+                    s = line.strip()
+                    if not s:
+                        out.append(line)
+                        continue
+                    if s.startswith("#"):
+                        m = re.match(r'(#EXT-X-MAP:URI=")([^"]+)(".*)$', s)
+                        if m:
+                            out.append(m.group(1) + wrap(base, m.group(2)) + m.group(3))
+                            continue
+                        if 'URI="' in s:
+                            out.append(re.sub(r'(URI=")([^"]+)(")',
+                                              lambda mm: mm.group(1) + wrap(base, mm.group(2)) + mm.group(3), s))
+                        else:
+                            out.append(line)
+                        continue
+                    out.append(wrap(base, s))
+                payload = ("\n".join(out) + "\n").encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(payload)
+                return
+            # media segment (fMP4 disguised as .png/.jpg) -> serve as mp4
             self.send_response(200)
             self.send_header("Content-Type", "video/mp4")
             self.send_header("Content-Length", str(len(body)))
@@ -377,31 +413,30 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             self.send_json({"code": 0, "msg": "proxy error: %s" % e}, 502)
 
-    # ---- play entry: /play/<id>.m3u8
+    # ---- play entry: /play/<vid>.m3u8?id=<tmdb>[&s=1&e=2]
     def play(self, q):
         vid = q.get("id", [""])[0]
-        tmdb = ""
+        season = q.get("s", [""])[0]
+        ep = q.get("e", [""])[0]
         m = re.search(r"(\d{3,})", vid)
-        if m:
-            tmdb = m.group(1)
+        tmdb = m.group(1) if m else ""
         if not tmdb:
             return self.send_json({"code": 0, "msg": "bad id"}, 400)
+        is_tv = bool(season and ep)
+        rel = ("/watch/tv/%s/%s/%s" % (tmdb, season, ep)) if is_tv else ("/watch/movie/%s" % tmdb)
+        ck = "%s|%s|%s" % (tmdb, season, ep)
         with PLAY_LOCK:
-            v = PLAY.get(tmdb)
-            if v and _now() - v[0] < PLAY_TTL:
-                url = v[1]
-            else:
-                url = None
+            v = PLAY.get(ck)
+            url = v[1] if (v and _now() - v[0] < PLAY_TTL) else None
         if not url:
-            url = capture_m3u8(tmdb)
+            url = capture_m3u8(rel, budget=(22000 if is_tv else 10000))
             if not url:
                 return self.send_json({"code": 0, "msg": "无法解析播放地址（站点可能已改版）"}, 502)
             with PLAY_LOCK:
-                PLAY[tmdb] = (_now(), url)
-        host = self.headers.get("Host") or "127.0.0.1:8083"
+                PLAY[ck] = (_now(), url)
         target = url
-        if not target.endswith("master.m3u8"):
-            target = target.replace("/1080p/playlist.m3u8", "/master.m3u8")
+        if "master.m3u8" not in target:
+            target = target.rsplit("/", 1)[0] + "/master.m3u8"
         body = proxy_playlist(target).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "application/vnd.apple.mpegurl")
@@ -474,13 +509,23 @@ class Handler(BaseHTTPRequestHandler):
             dom, _ = dump_dom("/" + vid, budget_ms=10000, timeout=60)
             item = parse_detail(vid, dom)
             if item.get("vod_name") in ("", "Cinejoy"):
-                # cold profile / slow route: one more try with a longer budget
                 dom, _ = dump_dom("/" + vid, budget_ms=16000, timeout=75)
                 item = parse_detail(vid, dom)
-            tmdb = re.search(r"(\d{3,})-", vid)
-            if tmdb:
-                host = self.headers.get("Host") or "127.0.0.1:8083"
-                item["vod_play_url"] = "第1集$http://%s/play/%s.m3u8?id=%s" % (host, vid, tmdb.group(1))
+            host = self.headers.get("Host") or "127.0.0.1:8083"
+            eps = sorted({(int(s), int(e)) for _, s, e in TV_LINK_RE.findall(dom)})
+            if eps:
+                parts = []
+                for s, e in eps:
+                    tid = TV_LINK_RE.search(dom).group(1)
+                    parts.append("S%02dE%02d$http://%s/play/tv.m3u8?id=%s&s=%d&e=%d"
+                                 % (s, e, host, tid, s, e))
+                item["vod_play_url"] = "#".join(parts)
+                item["vod_remarks"] = "剧集 · 已找到 %d 集" % len(parts)
+                item["vod_play_from"] = "Cinejoy"
+            else:
+                tmdb = re.search(r"(\d{3,})-", vid)
+                if tmdb:
+                    item["vod_play_url"] = "第1集$http://%s/play/%s.m3u8?id=%s" % (host, vid, tmdb.group(1))
             cache_put(ck, item)
             out.append(item)
         return out
