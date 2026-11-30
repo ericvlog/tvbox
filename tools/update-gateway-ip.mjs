@@ -26,6 +26,7 @@ const TARGETS = [
   { key: 'sexkbj-lan', port: 8081, site: 'sexkbj-gateway' },
   { key: 'erome-lan', port: 8082, site: 'erome-gateway' },
   { key: 'heroero-lan', port: 8084, site: 'heroero-gateway' },
+  { key: 'cinejoy-lan', port: 8083, site: 'cinejoy-gateway' },
 ];
 const CONFIGS = ['tv18.json', 'tv18-standalone.json'];
 

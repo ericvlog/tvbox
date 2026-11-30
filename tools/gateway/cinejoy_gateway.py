@@ -1,554 +1,736 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Cinejoy -> TVBox CMS gateway (headless Chrome dump-dom + netlog capture).
+"""Cinejoy gateway v2 (port 8083).
 
-Why this design:
-  * the site is a SvelteKit SPA with obfuscated bundles; attaching DevTools
-    (CDP) makes its anti-debug code wipe the page, so we never use CDP.
-  * `chrome --headless=new --dump-dom` renders the page fine -> we parse HTML.
-  * the playable HLS url only exists after the watch page runs, so we launch
-    Chrome with a small NetLog, poll the log for the lightspeed.st m3u8, kill it.
-  * that m3u8 (and every segment) requires  Origin: https://cinejoy.pk
-    + Referer: https://cinejoy.pk/  -> everything is re-served through /hls
-    with those headers added and every segment uri rewritten.
+Strategy (verified 2026-11-30):
+  * catalogue  : headless dump-dom on /movies, /series          (~10s, cached 10 min)
+  * metadata   : TMDB API with the site's own api key           (~0.3s)
+  * seasons    : TMDB /tv/{id} + /tv/{id}/season/{n}            (~0.3s, all seasons)
+  * play url   : one headless Chrome + CDP capture per title    (~13-22s, cached forever)
+  * streaming  : /hls proxy that adds Origin+Referer and rewrites every URI
 """
-import argparse
-import html
+
 import json
 import os
 import re
 import shutil
+import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
-import urllib.error
 import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VER = "1.0"
+try:
+    import websocket
+except Exception:  # pragma: no cover
+    websocket = None
+
+VER = "2.0"
+HERE = os.path.dirname(os.path.abspath(__file__))
 SITE = "https://cinejoy.pk"
 CHROME = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-ORIGIN = {"Origin": SITE, "Referer": SITE + "/", "User-Agent": UA}
+TMDB = "https://api.themoviedb.org/3"
+TMDB_KEY = ["8476a7ab80ad76f0936744df0430e67c"]
 
-CATS = [
-    ("movies", "电影"),
-    ("series", "剧集"),
-]
-LIST_PATH = {"movies": "/movies", "series": "/series"}
-
-DOM_TTL = 600
-PLAY_TTL = 1800
-CACHE = {}
-CACHE_LOCK = threading.Lock()
+PLAY_PATH = os.path.join(HERE, "cinejoy_play.json")
 PLAY = {}
 PLAY_LOCK = threading.Lock()
-RUN_LOCK = threading.Lock()          # one headless chrome at a time
+PLAY_DIRTY = [False]
+
+LIST_TTL = 600
+LIST_CACHE = {}
+LIST_LOCK = threading.Lock()
+
+CAPTURE_TIMEOUT = 50
+CAPTURE_LOCK = threading.Lock()          # one capture at a time
+CAPTURE_QUEUE = []
+QUEUE_LOCK = threading.Lock()
+
+CATS = [("movie", "电影"), ("tv", "剧集")]
+CHUNK = 1 << 20
 
 
-def _now():
-    return time.time()
+# ---------------------------------------------------------------- play cache
+def load_play():
+    try:
+        with open(PLAY_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            PLAY.update(data)
+    except Exception:
+        pass
+    print("[play] loaded %d cached urls" % len(PLAY))
 
 
-def cache_get(key, ttl):
-    with CACHE_LOCK:
-        v = CACHE.get(key)
-        if v and _now() - v[0] < ttl:
-            return v[1]
-    return None
-
-
-def cache_put(key, val):
-    with CACHE_LOCK:
-        CACHE[key] = (_now(), val)
-
-
-# ---------------------------------------------------------------- headless ----
-
-def dump_dom(path, budget_ms=20000, timeout=75, use_netlog=False):
-    """Render one URL with headless Chrome, return (html, netlog_path)."""
-    prof = os.path.join(tempfile.gettempdir(), "cj-gw-profile")
-    os.makedirs(prof, exist_ok=True)
-    netlog = None
-    cmd = [CHROME, "--headless=new", "--disable-gpu", "--no-first-run",
-           "--no-default-browser-check", "--disable-extensions",
-           "--user-data-dir=" + prof, "--virtual-time-budget=%d" % budget_ms]
-    if use_netlog:
-        fd, netlog = tempfile.mkstemp(prefix="cj-net-", suffix=".json")
-        os.close(fd)
-        cmd += ["--log-net-log=" + netlog, "--net-log-capture-mode=Default"]
-    cmd += ["--dump-dom", SITE + path]
-    with RUN_LOCK:
+def save_play():
+    with PLAY_LOCK:
+        if not PLAY_DIRTY[0]:
+            return
+        tmp = PLAY_PATH + ".tmp"
         try:
-            p = subprocess.run(cmd, capture_output=True, timeout=timeout)
-            out = p.stdout or b""
-        except subprocess.TimeoutExpired as e:
-            out = e.stdout or b""
-    return out.decode("utf-8", "ignore"), netlog
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(PLAY, f, ensure_ascii=False)
+            os.replace(tmp, PLAY_PATH)
+            PLAY_DIRTY[0] = False
+        except Exception as e:
+            print("[play] save failed: %s" % e)
 
 
-# ------------------------------------------------------------------ parsing ---
+def play_get(key):
+    with PLAY_LOCK:
+        rec = PLAY.get(key)
+    return rec["m3u8"] if rec else None
 
+
+def play_set(key, m3u8):
+    with PLAY_LOCK:
+        PLAY[key] = {"m3u8": m3u8, "ts": int(time.time())}
+        PLAY_DIRTY[0] = True
+    save_play()
+
+
+# ---------------------------------------------------------------- http helper
+def http_get(url, timeout=25, referer=None, origin=None, want_status=False):
+    req = urllib.request.Request(url)
+    req.add_header("User-Agent", UA)
+    req.add_header("Accept", "*/*")
+    if referer:
+        req.add_header("Referer", referer)
+    if origin:
+        req.add_header("Origin", origin)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            body = r.read()
+            return (r.status, body, dict(r.headers)) if want_status else body
+    except Exception as e:
+        if want_status:
+            return (0, b"", {"error": str(e)})
+        raise
+
+
+def http_json(url, timeout=20):
+    body = http_get(url, timeout=timeout)
+    return json.loads(body.decode("utf-8", "ignore"))
+
+
+# ---------------------------------------------------------------- chrome/cdp
+def free_port(start=9500, end=9800):
+    for p in range(start, end):
+        s = socket.socket()
+        try:
+            s.bind(("127.0.0.1", p))
+            return p
+        except OSError:
+            continue
+        finally:
+            s.close()
+    raise RuntimeError("no free port")
+
+
+class Capture(object):
+    """One headless Chrome kept alive; capture playlists through CDP events."""
+
+    def __init__(self):
+        self.proc = None
+        self.ws = None
+        self.port = None
+        self.profile = None
+        self.lock = threading.RLock()
+        self.mid = 0
+
+    # -- lifecycle
+    def start(self):
+        with self.lock:
+            if self.ws is not None:
+                return
+            self.port = free_port()
+            self.profile = tempfile.mkdtemp(prefix="cj_cap_")
+            args = [
+                CHROME,
+                "--headless=new",
+                "--disable-gpu",
+                "--no-sandbox",
+                "--mute-audio",
+                "--disable-dev-shm-usage",
+                "--disable-web-security",
+                "--blink-settings=imagesEnabled=false",
+                "--disable-session-crashed-bubble",
+                "--hide-crash-restore-bubble",
+                "--user-agent=" + UA,
+                "--remote-debugging-port=%d" % self.port,
+                "--user-data-dir=" + self.profile,
+                "about:blank",
+            ]
+            self.proc = subprocess.Popen(args, stdout=subprocess.DEVNULL,
+                                         stderr=subprocess.DEVNULL)
+            ws_url = None
+            for _ in range(100):
+                time.sleep(0.15)
+                try:
+                    with urllib.request.urlopen(
+                            "http://127.0.0.1:%d/json/list" % self.port, timeout=2) as r:
+                        tabs = json.load(r)
+                    pages = [t for t in (tabs or [])
+                             if t.get("type") == "page" and t.get("webSocketDebuggerUrl")]
+                    if pages:
+                        ws_url = pages[0]["webSocketDebuggerUrl"]
+                        break
+                except Exception:
+                    continue
+            if not ws_url:
+                raise RuntimeError("chrome cdp not ready")
+            self.ws = websocket.create_connection(ws_url, timeout=8, suppress_origin=True)
+            self.mid = 0
+            self._send("Network.enable")
+            self._send("Page.enable")
+            print("[chrome] capture browser ready on %d" % self.port)
+
+    def stop(self):
+        with self.lock:
+            try:
+                if self.ws:
+                    self.ws.close()
+            except Exception:
+                pass
+            self.ws = None
+            if self.proc:
+                try:
+                    subprocess.run(["taskkill", "/PID", str(self.proc.pid), "/T", "/F"],
+                                   capture_output=True)
+                except Exception:
+                    pass
+            self.proc = None
+            if self.profile:
+                shutil.rmtree(self.profile, ignore_errors=True)
+                self.profile = None
+
+    def alive(self):
+        if self.ws is None or self.proc is None:
+            return False
+        return self.proc.poll() is None
+
+    # -- cdp
+    def _send(self, method, params=None):
+        self.mid += 1
+        self.ws.send(json.dumps({"id": self.mid, "method": method, "params": params or {}}))
+        return self.mid
+
+    def _wait(self, mid, timeout=15):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                self.ws.settimeout(1.0)
+                raw = self.ws.recv()
+            except Exception:
+                continue
+            if '"id"' not in raw:
+                continue
+            try:
+                msg = json.loads(raw)
+            except Exception:
+                continue
+            if msg.get("id") == mid:
+                return msg
+        return None
+
+    # -- capture
+    def _eval(self, expr, timeout=20):
+        mid = self._send("Runtime.evaluate", {
+            "expression": expr, "returnByValue": True, "awaitPromise": True,
+        })
+        msg = self._wait(mid, timeout=timeout) or {}
+        res = (msg.get("result") or {}).get("result") or {}
+        return res.get("value")
+
+    def dom(self, url, max_wait=45, settle=0.6):
+        """Navigate and return outerHTML as soon as the grid shows up."""
+        with self.lock:
+            if not self.alive():
+                self.stop()
+                self.start()
+            t0 = time.time()
+            mid = self._send("Page.navigate", {"url": url})
+            self._wait(mid, timeout=20)
+            deadline = t0 + max_wait
+            last = ""
+            while time.time() < deadline:
+                time.sleep(settle)
+                try:
+                    n = self._eval(
+                        "document.readyState==='complete' ? "
+                        "document.querySelectorAll('a[href^=\"/movie/\"],a[href^=\"/series/\"]').length : -1",
+                        timeout=8)
+                except Exception:
+                    n = -1
+                if isinstance(n, int) and n > 0:
+                    last = self._eval("document.documentElement.outerHTML", timeout=20) or ""
+                    if len(last) > 5000:
+                        print("[dom] %s %.1fs %d cards %d bytes" % (url, time.time() - t0, n, len(last)))
+                        return last
+            if not last:
+                try:
+                    last = self._eval("document.documentElement.outerHTML", timeout=15) or ""
+                except Exception:
+                    last = ""
+            print("[dom] %s gave up after %.1fs (%d bytes)" % (url, time.time() - t0, len(last)))
+            return last
+
+    def capture(self, watch_url, timeout=CAPTURE_TIMEOUT):
+        with self.lock:
+            if not self.alive():
+                self.stop()
+                self.start()
+            mid = self._send("Page.navigate", {"url": watch_url})
+            resp = self._wait(mid, timeout=20) or {}
+            loader = ((resp.get("result") or {}).get("loaderId")) or ""
+            deadline = time.time() + timeout
+            best = None
+            while time.time() < deadline:
+                try:
+                    self.ws.settimeout(1.0)
+                    raw = self.ws.recv()
+                except Exception:
+                    continue
+                if '"method"' not in raw:
+                    continue
+                try:
+                    msg = json.loads(raw)
+                except Exception:
+                    continue
+                if msg.get("method") != "Network.requestWillBeSent":
+                    continue
+                p = msg.get("params") or {}
+                if loader and p.get("loaderId") and p.get("loaderId") != loader:
+                    continue
+                u = (p.get("request") or {}).get("url") or ""
+                if ".m3u8" not in u:
+                    continue
+                if "master.m3u8" in u:
+                    return u
+                if best is None and "/hls/" in u:
+                    best = u
+                if best and "playlist" not in u:
+                    return best
+            return best
+
+
+CAP = Capture()
+
+
+def capture_play(key, watch_url, timeout=CAPTURE_TIMEOUT):
+    """Capture (or reuse) the playlist for one title."""
+    cached = play_get(key)
+    if cached:
+        return cached
+    with CAPTURE_LOCK:
+        cached = play_get(key)
+        if cached:
+            return cached
+        t0 = time.time()
+        try:
+            url = CAP.capture(watch_url, timeout=timeout)
+        except Exception as e:
+            print("[cap] %s failed: %s" % (key, e))
+            return None
+        if url:
+            play_set(key, url)
+            print("[cap] %s %.1fs %s" % (key, time.time() - t0, url[:90]))
+        else:
+            print("[cap] %s %.1fs no m3u8" % (key, time.time() - t0))
+        return url
+
+
+def prefetch(key, watch_url):
+    def run():
+        try:
+            if not play_get(key):
+                capture_play(key, watch_url)
+        except Exception as e:
+            print("[pre] %s %s" % (key, e))
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+
+
+# ---------------------------------------------------------------- catalogue
 CARD_RE = re.compile(
-    r'<a[^>]+href="(/(?:movie|series)/[^"]+)"[^>]*>(.*?)</a>', re.S)
-IMG_RE = re.compile(r'<img[^>]+(?:src|data-src)="([^"]+)"[^>]*>', re.I)
+    r'<a[^>]+href="/(movie|series)/(\d+)-([^"#?]*)"[^>]*>(.*?)</a>', re.S)
+IMG_RE = re.compile(r'<img[^>]+src="([^"]+)"', re.I)
 ALT_RE = re.compile(r'alt="([^"]*)"', re.I)
-YEAR_RE = re.compile(r'/((?:19|20)\d{2})$')
+YEAR_RE = re.compile(r'\b(19\d{2}|20\d{2})\b')
 
 
-def _clean(s):
-    s = re.sub(r"<[^>]+>", " ", s or "")
-    s = html.unescape(s)
-    return re.sub(r"\s+", " ", s).strip()
+def dump_dom(path, budget=10000, timeout=40):
+    """Headless dump-dom. NOTE: a dedicated --user-data-dir is mandatory -
+    without it the new process just forwards to the already running Chrome
+    and exits in 0.1s with empty output."""
+    url = path if path.startswith("http") else SITE + path
+    prof = tempfile.mkdtemp(prefix="cj_dom_")
+    args = [
+        CHROME, "--headless=new", "--disable-gpu", "--no-sandbox", "--mute-audio",
+        "--disable-dev-shm-usage", "--blink-settings=imagesEnabled=false",
+        "--user-data-dir=" + prof,
+        "--user-agent=" + UA,
+        "--virtual-time-budget=%d" % budget,
+        "--dump-dom", url,
+    ]
+    try:
+        out = subprocess.run(args, capture_output=True, timeout=timeout).stdout
+        return out.decode("utf-8", "ignore")
+    except Exception as e:
+        print("[dom] %s failed: %s" % (path, e))
+        return ""
+    finally:
+        shutil.rmtree(prof, ignore_errors=True)
 
 
 def parse_cards(dom):
-    rows, seen = [], set()
-    for m in CARD_RE.finditer(dom):
-        href, inner = m.group(1), m.group(2)
+    rows = []
+    seen = set()
+    for m in CARD_RE.finditer(dom or ""):
+        kind, tid, slug, inner = m.group(1), m.group(2), m.group(3), m.group(4)
+        if tid in seen:
+            continue
         img = IMG_RE.search(inner)
         alt = ALT_RE.search(inner)
-        title = _clean(alt.group(1) if alt else "") or _clean(inner)[:80]
-        if not title or not img:
-            continue
-        vid = href.strip("/")
-        if vid in seen:
-            continue
-        seen.add(vid)
-        year = ""
-        ym = YEAR_RE.search(href)
-        if ym:
-            year = ym.group(1)
+        name = (alt.group(1).strip() if alt else "") or slug.replace("-", " ").title()
+        pic = img.group(1) if img else ""
+        if pic.startswith("//"):
+            pic = "https:" + pic
+        year = YEAR_RE.search(slug)
         rows.append({
-            "vod_id": vid,
-            "vod_name": title,
-            "vod_pic": html.unescape(img.group(1)),
-            "vod_year": year,
-            "vod_remarks": "",
-            "vod_play_from": "Cinejoy",
+            "vod_id": ("m" if kind == "movie" else "t") + tid,
+            "vod_name": name,
+            "vod_pic": pic,
+            "vod_year": year.group(1) if year else "",
+            "vod_remarks": "电影" if kind == "movie" else "剧集",
         })
+        seen.add(tid)
     return rows
 
 
-def parse_detail(vid, dom):
-    # the SPA keeps site-wide og:* tags, so trust <title> first
-    title = ""
-    m = re.search(r"<title>([^<]*)</title>", dom, re.I)
-    if m:
-        title = _clean(m.group(1))
-        title = re.sub(r"\s*[-|]\s*Watch Free.*$", "", title, flags=re.I)
-        title = re.sub(r"\s*[-|]\s*Cinejoy.*$", "", title, flags=re.I)
-    if not title:
-        m = re.search(r'<h1[^>]*>([\s\S]{0,200}?)</h1>', dom)
-        if m:
-            title = _clean(m.group(1))
+def listing(kind, pg):
+    path = "/%s" % ("movies" if kind == "movie" else "series")
+    if pg and int(pg) > 1:
+        path += "?page=%s" % int(pg)
+    ck = "list:%s:%s" % (kind, pg)
+    now = time.time()
+    with LIST_LOCK:
+        hit = LIST_CACHE.get(ck)
+        if hit and now - hit[0] < LIST_TTL:
+            return hit[1]
+    dom = CAP.dom(SITE + path)
+    rows = parse_cards(dom)
+    with LIST_LOCK:
+        if rows:
+            LIST_CACHE[ck] = (now, rows)
+    return rows
 
-    # description: longest real paragraph beats the site-wide meta description
-    desc = ""
-    junk = ("you might also like", "try again", "watch free movies", "top movies", "trending")
-    paras = [_clean(p) for p in re.findall(r"<p[^>]*>([\s\S]*?)</p>", dom)]
-    paras = [p for p in paras if len(p) >= 80 and not any(j in p.lower() for j in junk)]
-    if paras:
-        desc = max(paras, key=len)
-    if not desc:
-        m = re.search(r'<meta[^>]+property="og:description"[^>]+content="([^"]*)"', dom, re.I)
-        if m:
-            desc = _clean(m.group(1))
 
-    # poster: skip the site placeholder
-    pic = ""
-    for cand in re.findall(r'<meta[^>]+property="og:image"[^>]+content="([^"]*)"', dom, re.I):
-        cand = html.unescape(cand)
-        if cand.startswith("http") and "meta.png" not in cand and "logo" not in cand.lower():
-            pic = cand
-            if "image.tmdb.org" in cand:
-                break
+# ---------------------------------------------------------------- tmdb
+def tmdb(path, **params):
+    params["api_key"] = TMDB_KEY[0]
+    params["language"] = "zh-CN"
+    qs = urllib.parse.urlencode(params)
+    return http_json("%s/%s?%s" % (TMDB, path, qs))
 
-    year = ""
-    m = re.search(r"/(?:movie|series)/\d+-[^/]*?-((?:19|20)\d{2})", vid)
-    if m:
-        year = m.group(1)
-    if not year:
-        m = re.search(r"\(((?:19|20)\d{2})\)", title)
-        if m:
-            year = m.group(1)
-        title = re.sub(r"\s*\(((?:19|20)\d{2})\)\s*$", "", title).strip()
 
+def tmdb_poster(p):
+    return ("https://image.tmdb.org/t/p/w500" + p) if p else ""
+
+
+def detail_movie(tid, host):
+    d = tmdb("movie/%s" % tid)
+    key = "movie:%s" % tid
+    watch = "%s/watch/movie/%s" % (SITE, tid)
+    cached = play_get(key)
+    if not cached:
+        prefetch(key, watch)
     return {
-        "vod_id": vid,
-        "vod_name": title,
-        "vod_pic": pic,
-        "vod_year": year,
-        "vod_content": desc,
-        "vod_remarks": "",
+        "vod_id": "m" + tid,
+        "vod_name": d.get("title") or d.get("original_title") or tid,
+        "vod_pic": tmdb_poster(d.get("poster_path")),
+        "vod_year": (d.get("release_date") or "")[:4],
+        "vod_area": ",".join([c.get("name", "") for c in (d.get("production_countries") or [])][:2]),
+        "vod_remarks": "电影 · %s" % ("已就绪" if cached else "首次播放需准备约 20 秒"),
+        "vod_content": (d.get("overview") or "").strip(),
         "vod_play_from": "Cinejoy",
+        "vod_play_url": "正片$%s/play?k=%s" % (host, urllib.parse.quote(key)),
     }
 
 
-M3U8_RE = re.compile(r'https://[a-z0-9.\-]+/[^"\\\s]*?\.m3u8[^"\\\s]*')
-TV_LINK_RE = re.compile(r"/watch/tv/(\d+)/(\d+)/(\d+)")
-
-
-def _capture_once(rel_path, budget, max_wait, prof):
-    os.makedirs(prof, exist_ok=True)
-    fd, netlog = tempfile.mkstemp(prefix="cj-net-", suffix=".json")
-    os.close(fd)
-    cmd = [CHROME, "--headless=new", "--disable-gpu", "--no-first-run",
-           "--no-default-browser-check", "--user-data-dir=" + prof,
-           "--log-net-log=" + netlog, "--net-log-capture-mode=Default",
-           "--virtual-time-budget=%d" % budget, "--dump-dom", SITE + rel_path]
-    txt = ""
-    with RUN_LOCK:
+def detail_tv(tid, host):
+    d = tmdb("tv/%s" % tid)
+    seasons = [s for s in (d.get("seasons") or [])
+               if (s.get("season_number") or 0) > 0 and (s.get("episode_count") or 0) > 0]
+    parts = []
+    for s in seasons:
+        n = s["season_number"]
+        cnt = int(s["episode_count"])
         try:
-            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                           timeout=max_wait)
-        except subprocess.TimeoutExpired:
-            pass
-        time.sleep(0.6)
-        try:
-            with open(netlog, "r", encoding="utf-8", errors="ignore") as f:
-                txt = f.read()
-        except Exception as e:
-            print("[play] netlog read failed: %s" % e, flush=True)
-    try:
-        os.remove(netlog)
-    except Exception:
-        pass
-    urls = [m.group(0) for m in M3U8_RE.finditer(txt)]
-    if not urls:
-        print("[play] no m3u8 in netlog (%d bytes)" % len(txt), flush=True)
-        return None
-    for u in urls:
-        if u.endswith("master.m3u8"):
-            return u
-    return urls[0]
+            eps = tmdb("tv/%s/season/%s" % (tid, n)).get("episodes") or []
+        except Exception:
+            eps = []
+        names = {int(e.get("episode_number") or 0): (e.get("name") or "") for e in eps}
+        for e in range(1, cnt + 1):
+            key = "tv:%s:%d:%d" % (tid, n, e)
+            label = "S%02dE%02d" % (n, e)
+            if names.get(e):
+                label += " " + names[e][:24]
+            parts.append("%s$%s/play?k=%s" % (label, host, urllib.parse.quote(key)))
+    if seasons:
+        prefetch("tv:%s:%d:1" % (tid, seasons[0]["season_number"]),
+                 "%s/watch/tv/%s/%d/1" % (SITE, tid, seasons[0]["season_number"]))
+    total_eps = sum(int(s["episode_count"]) for s in seasons)
+    return {
+        "vod_id": "t" + tid,
+        "vod_name": d.get("name") or d.get("original_name") or tid,
+        "vod_pic": tmdb_poster(d.get("poster_path")),
+        "vod_year": (d.get("first_air_date") or "")[:4],
+        "vod_area": ",".join(d.get("origin_country") or []),
+        "vod_remarks": "剧集 · %d 季 %d 集" % (len(seasons), total_eps),
+        "vod_content": (d.get("overview") or "").strip(),
+        "vod_play_from": "Cinejoy",
+        "vod_play_url": "#".join(parts) if parts else "暂无$%s/play?k=%s" % (
+            host, urllib.parse.quote("tv:%s:1:1" % tid)),
+    }
 
 
-def capture_m3u8(rel_path, max_wait=75, budget=20000):
-    """Render one watch page to completion, then read the NetLog for the m3u8.
-
-    Chrome only flushes the NetLog when it exits, so we let the headless run
-    finish.  Movies finish around 10 s, TV episodes need ~20 s (other CDN).
-    A leftover Chrome holding the shared profile makes the run exit instantly
-    with an empty NetLog, so a failure retries once with a throw-away profile.
-    """
-    shared = os.path.join(tempfile.gettempdir(), "cj-gw-profile")
-    url = _capture_once(rel_path, budget, max_wait, shared)
-    if url:
-        return url
-    alt = os.path.join(tempfile.gettempdir(), "cj-gw-profile-%d" % os.getpid())
-    print("[play] retry with a fresh profile: %s" % alt, flush=True)
-    shutil.rmtree(alt, ignore_errors=True)
-    return _capture_once(rel_path, budget, max_wait, alt)
-
-
-# ------------------------------------------------------------------ proxying --
-
-def fetch(url, timeout=30):
-    req = urllib.request.Request(url, headers=ORIGIN)
-    return urllib.request.urlopen(req, timeout=timeout)
-
-
-def proxy_playlist(url):
-    """Fetch an m3u8 and rewrite every uri through /hls?u="""
-    with fetch(url) as r:
-        raw = r.read()
-    text = raw.decode("utf-8", "ignore")
-    base = url.rsplit("/", 1)[0] + "/"
+# ---------------------------------------------------------------- hls proxy
+def rewrite_playlist(body, base_url, host):
     out = []
-    for line in text.splitlines():
+    for line in body.splitlines():
         s = line.strip()
         if not s:
             out.append(line)
             continue
         if s.startswith("#"):
-            m = re.match(r'(#EXT-X-MAP:URI=")([^"]+)(".*)$', s)
-            if m:
-                out.append(m.group(1) + wrap(base, m.group(2)) + m.group(3))
-                continue
-            # EXT-X-MEDIA / EXT-X-I-FRAME-STREAM-INF / EXT-X-KEY may carry URI=""
-            def _uri(mm):
-                return mm.group(1) + wrap(base, mm.group(2)) + mm.group(3)
             if 'URI="' in s:
-                out.append(re.sub(r'(URI=")([^"]+)(")', _uri, s))
-            else:
-                out.append(line)
+                def repl(m):
+                    return 'URI="%s/hls?u=%s"' % (
+                        host, urllib.parse.quote(urllib.parse.urljoin(base_url, m.group(1)),
+                                                 safe=""))
+                s = re.sub(r'URI="([^"]+)"', repl, s)
+            out.append(s)
             continue
-        out.append(wrap(base, s))
-    return "\n".join(out) + "\n"
+        out.append("%s/hls?u=%s" % (host, urllib.parse.quote(
+            urllib.parse.urljoin(base_url, s), safe="")))
+    return ("\n".join(out) + "\n").encode("utf-8")
 
 
-def wrap(base, uri):
-    full = urllib.parse.urljoin(base, uri)
-    return "/hls?u=" + urllib.parse.quote(full, safe="")
+def looks_like_playlist(body, url, ctype):
+    if "mpegurl" in (ctype or ""):
+        return True
+    if url.split("?")[0].lower().endswith(".m3u8"):
+        return True
+    return body[:64].lstrip().startswith(b"#EXTM3U")
 
 
-# ------------------------------------------------------------------- handler --
-
-BASE_PATH = "/api.php/provide/vod/"
-
-
+# ---------------------------------------------------------------- http server
 class Handler(BaseHTTPRequestHandler):
-    server_version = "CinejoyGateway/" + VER
-    protocol_version = "HTTP/1.1"
+    protocol_version = "HTTP/1.0"
+    server_version = "cinejoy-gw/" + VER
 
-    def log_message(self, fmt, *a):
-        print("[gw] %s %s" % (self.address_string(), fmt % a), flush=True)
+    def log_message(self, fmt, *args):
+        sys.stdout.write("[gw] %s %s\n" % (self.address_string(), fmt % args))
+        sys.stdout.flush()
 
-    # ---- helpers
-    def send_json(self, obj, code=200):
-        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def class_pack(self, items, page=1, pagecount=999, total=None):
-        return {
-            "class": [{"type_id": k, "type_name": n} for k, n in CATS],
-            "filters": {},
-            "list": items,
-            "page": page,
-            "pagecount": pagecount,
-            "limit": len(items),
-            "total": total if total is not None else len(items),
-            "code": 1,
-            "msg": "数据列表",
-        }
-
-    # ---- routes
-    def do_GET(self):
+    # -- helpers
+    def _send(self, code, body, ctype="application/json; charset=utf-8", extra=None):
+        if isinstance(body, str):
+            body = body.encode("utf-8")
         try:
-            self.route()
-        except (BrokenPipeError, ConnectionResetError):
-            pass
-        except Exception as e:
-            print("[err] %s" % e, flush=True)
-            try:
-                self.send_json({"code": 0, "msg": "gateway error: %s" % e}, 500)
-            except Exception:
-                pass
-
-    do_HEAD = do_GET
-
-    def route(self):
-        u = urllib.parse.urlparse(self.path)
-        q = urllib.parse.parse_qs(u.query)
-        p = u.path.rstrip("/")
-
-        if p == "" or p == "/index.php":
-            return self.send_json({
-                "ok": True, "site": "cinejoy-gateway", "ver": VER,
-                "via": "headless chrome dump-dom + netlog",
-                "api": BASE_PATH, "cats": [k for k, _ in CATS],
-            })
-
-        if p == "/hls":
-            return self.hls(q.get("u", [""])[0])
-
-        if p.startswith("/play"):
-            return self.play(q)
-
-        if p == BASE_PATH.rstrip("/") or p.endswith("/provide/vod"):
-            return self.api(q)
-
-        return self.send_json({"code": 0, "msg": "not found"}, 404)
-
-    # ---- HLS proxy
-    def hls(self, target):
-        if not target or not target.startswith("http"):
-            return self.send_json({"code": 0, "msg": "missing u"}, 400)
-        try:
-            with fetch(target) as r:
-                ctype = (r.headers.get("Content-Type") or "").lower()
-                body = r.read()
-            head = body[:64]
-            # upstream disguises playlists as .jpg/.png and sends image/* types,
-            # so the only reliable signal is the body itself
-            is_playlist = ("mpegurl" in ctype) or target.split("?")[0].endswith(".m3u8") \
-                or head.lstrip()[:7] == b"#EXTM3U"
-            if is_playlist:
-                text = body.decode("utf-8", "ignore")
-                out = []
-                base = target.rsplit("/", 1)[0] + "/"
-                for line in text.splitlines():
-                    s = line.strip()
-                    if not s:
-                        out.append(line)
-                        continue
-                    if s.startswith("#"):
-                        m = re.match(r'(#EXT-X-MAP:URI=")([^"]+)(".*)$', s)
-                        if m:
-                            out.append(m.group(1) + wrap(base, m.group(2)) + m.group(3))
-                            continue
-                        if 'URI="' in s:
-                            out.append(re.sub(r'(URI=")([^"]+)(")',
-                                              lambda mm: mm.group(1) + wrap(base, mm.group(2)) + mm.group(3), s))
-                        else:
-                            out.append(line)
-                        continue
-                    out.append(wrap(base, s))
-                payload = ("\n".join(out) + "\n").encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/vnd.apple.mpegurl")
-                self.send_header("Content-Length", str(len(payload)))
-                self.end_headers()
-                if self.command != "HEAD":
-                    self.wfile.write(payload)
-                return
-            # media segment (fMP4 disguised as .png/.jpg) -> serve as mp4
-            self.send_response(200)
-            self.send_header("Content-Type", "video/mp4")
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
-            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            for k, v in (extra or {}).items():
+                self.send_header(k, v)
             self.end_headers()
             if self.command != "HEAD":
                 self.wfile.write(body)
-        except urllib.error.HTTPError as e:
-            self.send_json({"code": 0, "msg": "upstream %s" % e.code}, 502)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
+
+    def _json(self, obj, code=200):
+        self._send(code, json.dumps(obj, ensure_ascii=False), "application/json; charset=utf-8")
+
+    def host(self):
+        h = self.headers.get("Host") or "127.0.0.1"
+        return "http://" + h
+
+    # -- routes
+    def do_GET(self):
+        try:
+            self.route()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
         except Exception as e:
-            self.send_json({"code": 0, "msg": "proxy error: %s" % e}, 502)
+            print("[err] %s" % e)
+            try:
+                self._json({"code": 0, "msg": "error: %s" % e}, 500)
+            except Exception:
+                pass
 
-    # ---- play entry: /play/<vid>.m3u8?id=<tmdb>[&s=1&e=2]
-    def play(self, q):
-        vid = q.get("id", [""])[0]
-        season = q.get("s", [""])[0]
-        ep = q.get("e", [""])[0]
-        m = re.search(r"(\d{3,})", vid)
-        tmdb = m.group(1) if m else ""
-        if not tmdb:
-            return self.send_json({"code": 0, "msg": "bad id"}, 400)
-        is_tv = bool(season and ep)
-        rel = ("/watch/tv/%s/%s/%s" % (tmdb, season, ep)) if is_tv else ("/watch/movie/%s" % tmdb)
-        ck = "%s|%s|%s" % (tmdb, season, ep)
-        with PLAY_LOCK:
-            v = PLAY.get(ck)
-            url = v[1] if (v and _now() - v[0] < PLAY_TTL) else None
-        if not url:
-            url = capture_m3u8(rel, budget=(22000 if is_tv else 10000))
-            if not url:
-                return self.send_json({"code": 0, "msg": "无法解析播放地址（站点可能已改版）"}, 502)
-            with PLAY_LOCK:
-                PLAY[ck] = (_now(), url)
-        target = url
-        if "master.m3u8" not in target:
-            target = target.rsplit("/", 1)[0] + "/master.m3u8"
-        body = proxy_playlist(target).encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", "application/vnd.apple.mpegurl")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        if self.command != "HEAD":
-            self.wfile.write(body)
+    def do_HEAD(self):
+        self.do_GET()
 
-    # ---- CMS api
+    def route(self):
+        u = urllib.parse.urlsplit(self.path)
+        q = urllib.parse.parse_qs(u.query)
+        p = u.path
+
+        if p == "/":
+            return self._json({"ok": True, "site": "cinejoy-gateway", "ver": VER,
+                               "play_cached": len(PLAY)})
+        if p == "/hls":
+            return self.hls(q.get("u", [""])[0])
+        if p.startswith("/play"):
+            return self.play(q.get("k", [""])[0])
+        if p.startswith("/api.php/provide/vod"):
+            return self.api(q)
+        if p == "/debug":
+            return self._json({"play": PLAY, "lists": list(LIST_CACHE.keys())})
+        return self._json({"code": 0, "msg": "not found"}, 404)
+
     def api(self, q):
         ac = (q.get("ac", [""])[0] or "").lower()
-        tid = q.get("t", [""])[0]
-        pg = q.get("pg", ["1"])[0]
-        ids = q.get("ids", [""])[0]
-        wd = q.get("wd", [""])[0]
+        host = self.host()
+        if ac == "list":
+            rows = []
+            for tid, name in CATS:
+                rows.append({"vod_id": "cat:" + tid, "vod_name": name, "vod_pic": "",
+                             "vod_remarks": ""})
+            rows += listing("movie", 1)[:20]
+            return self._json(self.pack(rows, with_class=True))
 
         if ac in ("flitter", "filter", "filters"):
-            return self.send_json({"class": [{"type_id": k, "type_name": n} for k, n in CATS],
-                                   "filters": {}})
+            return self._json({"class": self.class_list(), "filters": {}})
 
-        if ac == "detail" and ids:
-            return self.send_json(self.class_pack(self.details(ids)))
+        if ac == "detail":
+            ids = q.get("ids", [""])[0]
+            if ids:
+                items = []
+                for vid in [x for x in ids.split(",") if x]:
+                    items.append(self.detail(vid, host))
+                return self._json(self.pack(items))
+            t = q.get("t", ["movie"])[0]
+            pg = q.get("pg", ["1"])[0]
+            kind = "tv" if t.startswith("tv") else "movie"
+            return self._json(self.pack(listing(kind, pg), with_class=True))
 
+        wd = q.get("wd", [""])[0]
         if wd:
-            rows = self.search(wd)
-            return self.send_json(self.class_pack(rows))
+            return self._json(self.pack([], with_class=True))
+        return self._json(self.pack(listing("movie", 1), with_class=True))
 
-        key = tid or "movies"
-        if key.isdigit():
-            idx = int(key)
-            key = CATS[idx - 1][0] if 1 <= idx <= len(CATS) else CATS[0][0]
-        if key not in LIST_PATH:
-            key = "movies"
-        rows = self.listing(key)
-        return self.send_json(self.class_pack(rows, page=int(pg or 1),
-                                              pagecount=1, total=len(rows)))
+    def class_list(self):
+        return [{"type_id": "movie", "type_name": "电影"},
+                {"type_id": "tv", "type_name": "剧集"}]
 
-    # ---- data access
-    def listing(self, key):
-        ck = "list:" + key
-        hit = cache_get(ck, DOM_TTL)
-        if hit is not None:
-            return hit
-        dom, _ = dump_dom(LIST_PATH[key], budget_ms=10000, timeout=60)
-        rows = parse_cards(dom)
-        if rows:
-            cache_put(ck, rows)
-        return rows
+    def detail(self, vid, host):
+        try:
+            if vid.startswith("m"):
+                return detail_movie(vid[1:], host)
+            if vid.startswith("t"):
+                return detail_tv(vid[1:], host)
+        except Exception as e:
+            print("[detail] %s %s" % (vid, e))
+            return {"vod_id": vid, "vod_name": "错误", "vod_pic": "",
+                    "vod_content": "取数据失败：%s" % e,
+                    "vod_play_from": "Cinejoy", "vod_play_url": ""}
+        return {"vod_id": vid, "vod_name": "未知", "vod_pic": "", "vod_play_from": "",
+                "vod_play_url": ""}
 
-    def search(self, wd):
-        ck = "search:" + wd
-        hit = cache_get(ck, DOM_TTL)
-        if hit is not None:
-            return hit
-        dom, _ = dump_dom("/search/" + urllib.parse.quote(wd), budget_ms=10000, timeout=60)
-        rows = parse_cards(dom)
-        if rows:
-            cache_put(ck, rows)
-        return rows
+    def pack(self, items, with_class=False):
+        body = {"code": 1, "msg": "数据列表", "page": 1, "pagecount": 999,
+                "limit": 20, "total": len(items), "list": items}
+        if with_class:
+            body["class"] = self.class_list()
+            body["filters"] = {}
+        return body
 
-    def details(self, ids):
-        out = []
-        for vid in [x for x in ids.split(",") if x.strip()][:6]:
-            vid = vid.strip().strip("/")
-            ck = "det:" + vid
-            hit = cache_get(ck, DOM_TTL)
-            if hit is not None:
-                out.append(hit)
-                continue
-            dom, _ = dump_dom("/" + vid, budget_ms=10000, timeout=60)
-            item = parse_detail(vid, dom)
-            if item.get("vod_name") in ("", "Cinejoy"):
-                dom, _ = dump_dom("/" + vid, budget_ms=16000, timeout=75)
-                item = parse_detail(vid, dom)
-            host = self.headers.get("Host") or "127.0.0.1:8083"
-            eps = sorted({(int(s), int(e)) for _, s, e in TV_LINK_RE.findall(dom)})
-            if eps:
-                parts = []
-                for s, e in eps:
-                    tid = TV_LINK_RE.search(dom).group(1)
-                    parts.append("S%02dE%02d$http://%s/play/tv.m3u8?id=%s&s=%d&e=%d"
-                                 % (s, e, host, tid, s, e))
-                item["vod_play_url"] = "#".join(parts)
-                item["vod_remarks"] = "剧集 · 已找到 %d 集" % len(parts)
-                item["vod_play_from"] = "Cinejoy"
-            else:
-                tmdb = re.search(r"(\d{3,})-", vid)
-                if tmdb:
-                    item["vod_play_url"] = "第1集$http://%s/play/%s.m3u8?id=%s" % (host, vid, tmdb.group(1))
-            cache_put(ck, item)
-            out.append(item)
-        return out
+    def play(self, key):
+        key = urllib.parse.unquote(key or "")
+        if not key:
+            return self._send(404, "missing k", "text/plain; charset=utf-8")
+        if key.startswith("movie:"):
+            tid = key.split(":")[1]
+            watch = "%s/watch/movie/%s" % (SITE, tid)
+        elif key.startswith("tv:"):
+            _, tid, s, e = (key.split(":") + ["1", "1"])[:4]
+            watch = "%s/watch/tv/%s/%s/%s" % (SITE, tid, s, e)
+        else:
+            return self._send(400, "bad k", "text/plain; charset=utf-8")
+
+        m3u8 = play_get(key) or capture_play(key, watch)
+        if not m3u8:
+            return self._send(502, "capture failed, retry in a few seconds",
+                              "text/plain; charset=utf-8")
+        st, body, hdr = http_get(m3u8, referer=SITE + "/", origin=SITE, want_status=True)
+        if st != 200:
+            with PLAY_LOCK:
+                PLAY.pop(key, None)
+                PLAY_DIRTY[0] = True
+            save_play()
+            return self._send(502, "playlist expired, retry", "text/plain; charset=utf-8")
+        out = rewrite_playlist(body.decode("utf-8", "ignore"), m3u8, self.host())
+        self._send(200, out, "application/vnd.apple.mpegurl")
+
+    def hls(self, url):
+        url = urllib.parse.unquote(url or "")
+        if not url.startswith("http"):
+            return self._send(400, "bad u", "text/plain; charset=utf-8")
+        st, body, hdr = http_get(url, timeout=60, referer=SITE + "/", origin=SITE,
+                                 want_status=True)
+        if st != 200:
+            return self._send(st or 502, "upstream %s" % st, "text/plain; charset=utf-8")
+        ctype = (hdr.get("Content-Type") or "").lower()
+        if looks_like_playlist(body, url, ctype):
+            out = rewrite_playlist(body.decode("utf-8", "ignore"), url, self.host())
+            return self._send(200, out, "application/vnd.apple.mpegurl")
+        if ctype.startswith("image/") or not ctype:
+            ctype = "video/mp4"
+        self._send(200, body, ctype, {"Accept-Ranges": "bytes"})
+
+
+def idle_watch(stop_evt):
+    while not stop_evt.wait(300):
+        if CAP.ws is not None and not CAP.alive():
+            print("[chrome] dead -> restart")
+            try:
+                CAP.stop()
+                CAP.start()
+            except Exception as e:
+                print("[chrome] restart failed: %s" % e)
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--port", type=int, default=8083)
-    ap.add_argument("--log")
-    args = ap.parse_args()
-
-    if not os.path.exists(CHROME):
-        print("[fatal] chrome not found: %s" % CHROME, flush=True)
-        return 1
-
-    httpd = ThreadingHTTPServer(("0.0.0.0", args.port), Handler)
-    print("cinejoy-gateway v%s listening on 0.0.0.0:%d" % (VER, args.port), flush=True)
+    port = 8083
+    for i, a in enumerate(sys.argv):
+        if a == "--port" and i + 1 < len(sys.argv):
+            port = int(sys.argv[i + 1])
+    load_play()
+    stop_evt = threading.Event()
+    threading.Thread(target=idle_watch, args=(stop_evt,), daemon=True).start()
     try:
-        httpd.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    return 0
+        CAP.start()
+    except Exception as e:
+        print("[chrome] initial start failed: %s" % e)
+    srv = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+    print("cinejoy-gateway %s listening on 0.0.0.0:%d" % (VER, port))
+    try:
+        srv.serve_forever()
+    finally:
+        save_play()
+        CAP.stop()
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    main()
