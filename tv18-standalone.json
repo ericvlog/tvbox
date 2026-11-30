@@ -29,10 +29,10 @@
       "quickSearch": 1
     },
     {
-      "key": "heroero-lan",
-      "name": "HeroEro[网关]",
-      "type": 1,
-      "api": "http://10.116.214.223:8084/api.php/provide/vod/",
+      "key": "heroero-py",
+      "name": "HeroEro[py]",
+      "type": 3,
+      "api": "https://raw.githubusercontent.com/ericvlog/tvbox/main/tools/heroero.py",
       "searchable": 1,
       "quickSearch": 1
     },

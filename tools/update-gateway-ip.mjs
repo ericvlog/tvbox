@@ -25,6 +25,7 @@ const TARGETS = [
   { key: 'spankbang-lan', port: 8080, site: 'spankbang-gateway' },
   { key: 'sexkbj-lan', port: 8081, site: 'sexkbj-gateway' },
   { key: 'erome-lan', port: 8082, site: 'erome-gateway' },
+  { key: 'heroero-lan', port: 8084, site: 'heroero-gateway' },
 ];
 const CONFIGS = ['tv18.json', 'tv18-standalone.json'];
 
