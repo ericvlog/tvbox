@@ -29,14 +29,6 @@
       "quickSearch": 1
     },
     {
-      "key": "cinejoy-lan",
-      "name": "Cinejoy[网关]",
-      "type": 1,
-      "api": "http://10.116.214.223:8083/api.php/provide/vod/",
-      "searchable": 1,
-      "quickSearch": 1
-    },
-    {
       "key": "sexkbj-py",
       "name": "SexKBJ[韩]",
       "type": 3,
