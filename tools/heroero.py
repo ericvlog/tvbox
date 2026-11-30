@@ -36,11 +36,34 @@ VER = "v1"
 SITE = "https://heroero.com"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+# 站点 /categories/ 里实测存在的分类（2026-11-30 抓取，22 个）
+SUBCATS = [
+    ("nude-tv-shows", "电视裸戏"),
+    ("celebrity-sex-scenes", "明星性爱"),
+    ("nude-movie-scenes", "电影裸戏"),
+    ("explicit-sex-scenes", "露骨性爱"),
+    ("full-frontal-nudity", "全正面裸体"),
+    ("hot-sexy-scenes", "香艳场面"),
+    ("lesbian-scenes", "女女"),
+    ("group-sex-scenes", "群交场面"),
+    ("masturbation-scenes", "自慰场面"),
+    ("shower-scenes", "淋浴场面"),
+    ("retro-sex-scenes", "复古性爱"),
+    ("sexy-banned-comercial", "禁播广告"),
+    ("porn-music-videos-new", "色情 MV"),
+    ("celebrity-blowjob-scenes", "明星口交"),
+    ("naked-nude-model-on-stage", "舞台裸模"),
+    ("asian", "亚洲"),
+    ("big-boobs", "大胸"),
+    ("bdsm-videos", "BDSM"),
+    ("hentai-xxx-sartoons", "成人动画"),
+]
+
 CATS = [
     ("latest", "最近更新", "/latest-updates/%d/"),
     ("popular", "最热门", "/most-popular/%d/"),
     ("toprated", "评分最高", "/top-rated/%d/"),
-]
+] + [(slug, name, "/categories/%s/%%d/" % slug) for slug, name in SUBCATS]
 DOH_HOSTS = ("heroero.com", "www.heroero.com", "media.heroero.com", "media1.heroero.com")
 DOH_FALLBACK = {
     "heroero.com": "185.183.35.165",
