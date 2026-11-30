@@ -154,3 +154,21 @@ node tools\verify-urls.mjs tv18-standalone.json   # → 可达 632 | 失败 0
 - **本地网关 127.0.0.1:8326 活着但要鉴权**（返 401）；10000 端口的 Go 版没启动
 - 本机 git credential 里有 `ericvlog` 的 token（`gho_...`），GitHub API 匿名请求会 403 rate limit，
   要用认证请求
+
+## 环境事实（先读这一节）
+
+这些是**用户设备的真实能力**，和"我这边测不通"是两件事，别混。
+
+- **电视盒子（FongMi 影视）能直连被 ISP DNS 污染的站点**：`heroero.com`、`media.heroero.com`
+  在本机 PC 上解析到黑洞 `175.139.142.25`，但盒子上能正常解析并直接播放 CDN 直链。
+  → **优先给 py 源 + 直链**（`type 3`，`playerContent` 返回 `parse:0` 的原始 mp4/m3u8）。
+  网关只在三种情况下才用：CF 托管质询、需要登录态 cookie、必须切片代理长视频。
+- **PC 侧 DNS 被污染**：`erome.com` / `spankbang.com` / `heroero.com` 等一批成人域名在本机都指向
+  `175.139.142.25`。在本机验证站点必须走 DoH（`cloudflare-dns.com/dns-query`）拿真实 IP，
+  再用 `curl --resolve host:443:IP`，否则会得到假的"站点已死"结论。
+- **内网 IP 会变**（手机热点）：配置里 4 条 `*-lan` 的 `http://<IP>:port/...` 由
+  `tools/update-gateway-ip.mjs --push` 自动同步；内容没变就不提交。
+- **本机网关端口约定**：8080 spankbang（CF 质询）、8081 sexkbj（WordPress）、8082 erome（登录态）、
+  8084 heroero（备用，DNS 兜底）。8083 cinejoy 已从配置摘除（冷启动 30–90s 超过播放器超时）。
+- **播放器约 10 秒就放弃且不重试**：任何"点播时才现抓播放地址"的方案（>10s）都必然失败，
+  必须预解析 + 落盘缓存，或者干脆只做直链源。
