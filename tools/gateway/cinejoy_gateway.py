@@ -48,6 +48,7 @@ LIST_CACHE = {}
 LIST_LOCK = threading.Lock()
 
 CAPTURE_TIMEOUT = 50
+PREFETCH_ON_BOOT = [0]
 CAPTURE_LOCK = threading.Lock()          # one capture at a time
 CAPTURE_QUEUE = []
 QUEUE_LOCK = threading.Lock()
@@ -469,9 +470,20 @@ def listing(tid, pg, block=True):
     now = time.time()
     with LIST_LOCK:
         hit = LIST_CACHE.get(ck)
-        if hit and now - hit[0] < LIST_TTL:
-            return hit[1]
-    # 分类来自 TMDB 接口（0.3s），不需要浏览器；失败就用磁盘缓存顶上，盒子端永不空白
+    # 有缓存就立刻返回；过期了也在后台刷新（盒子端永不等待网络）
+    if hit:
+        if now - hit[0] >= LIST_TTL and ck not in LIST_WARMING:
+            LIST_WARMING.add(ck)
+            threading.Thread(target=warm_list, args=(tid, pg), daemon=True).start()
+        return hit[1]
+    with LIST_DISK_LOCK:
+        disk = LIST_DISK.get(ck)
+    if disk:
+        if ck not in LIST_WARMING:
+            LIST_WARMING.add(ck)
+            threading.Thread(target=warm_list, args=(tid, pg), daemon=True).start()
+        return disk
+    # 完全没有缓存：分类来自 TMDB 接口（约 0.3–2s，不需要浏览器）
     try:
         rows = tmdb_rows(path, pg, tid.startswith("movie"))
     except Exception as e:
@@ -483,10 +495,7 @@ def listing(tid, pg, block=True):
         with LIST_DISK_LOCK:
             LIST_DISK[ck] = rows
         save_lists()
-        return rows
-    with LIST_DISK_LOCK:
-        disk = LIST_DISK.get(ck)
-    return disk or []
+    return rows
 
 
 def tmdb_rows(path, pg, is_movie):
@@ -858,7 +867,9 @@ def main():
             CAP.start()
         except Exception as e:
             print("[chrome] initial start failed: %s" % e)
-        # 预抓热门前几条的播放地址（一条 20–30s，串行，失败不影响列表）
+        # 默认不在启动时预抓（抓一条要 20–50s，会把机器和盒子请求一起拖慢）
+        if not PREFETCH_ON_BOOT[0]:
+            return
         try:
             rows = listing("movie-popular", 1, block=True)[:5]
         except Exception:
