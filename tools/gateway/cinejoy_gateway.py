@@ -52,7 +52,15 @@ CAPTURE_LOCK = threading.Lock()          # one capture at a time
 CAPTURE_QUEUE = []
 QUEUE_LOCK = threading.Lock()
 
-CATS = [("movie", "电影"), ("tv", "剧集")]
+CATS = [
+    ("movie-popular", "电影·热门", "movie/popular"),
+    ("movie-now", "电影·上映中", "movie/now_playing"),
+    ("movie-top", "电影·高分", "movie/top_rated"),
+    ("tv-popular", "剧集·热门", "tv/popular"),
+    ("tv-onair", "剧集·在播", "tv/on_the_air"),
+    ("tv-top", "剧集·高分", "tv/top_rated"),
+]
+CAT_PATH = {c[0]: c[2] for c in CATS}
 CHUNK = 1 << 20
 
 
@@ -415,22 +423,104 @@ def parse_cards(dom):
     return rows
 
 
-def listing(kind, pg):
-    path = "/%s" % ("movies" if kind == "movie" else "series")
-    if pg and int(pg) > 1:
-        path += "?page=%s" % int(pg)
-    ck = "list:%s:%s" % (kind, pg)
+LIST_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cinejoy_list.json")
+LIST_DISK = {}
+LIST_DISK_LOCK = threading.Lock()
+LIST_WARMING = set()
+
+
+def load_lists():
+    global LIST_DISK
+    try:
+        with open(LIST_PATH, "r", encoding="utf-8") as fp:
+            data = json.load(fp)
+        with LIST_DISK_LOCK:
+            LIST_DISK = {k: v for k, v in data.items() if isinstance(v, list) and v}
+        print("[list] loaded %d cached pages" % len(LIST_DISK))
+    except Exception:
+        pass
+
+
+def save_lists():
+    try:
+        with LIST_DISK_LOCK:
+            data = dict(LIST_DISK)
+        if not data:
+            return
+        tmp = LIST_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fp:
+            json.dump(data, fp, ensure_ascii=False)
+        os.replace(tmp, LIST_PATH)
+    except Exception as e:
+        print("[list] save failed: %s" % e)
+
+
+def listing(tid, pg, block=True):
+    if tid in ("movie", "tv"):
+        tid = "movie-popular" if tid == "movie" else "tv-popular"
+    path = CAT_PATH.get(tid)
+    if not path:
+        tid, path = "movie-popular", CAT_PATH["movie-popular"]
+    try:
+        pg = int(pg or 1)
+    except Exception:
+        pg = 1
+    ck = "list:%s:%s" % (tid, pg)
     now = time.time()
     with LIST_LOCK:
         hit = LIST_CACHE.get(ck)
         if hit and now - hit[0] < LIST_TTL:
             return hit[1]
-    dom = CAP.dom(SITE + path)
-    rows = parse_cards(dom)
-    with LIST_LOCK:
-        if rows:
+    # 分类来自 TMDB 接口（0.3s），不需要浏览器；失败就用磁盘缓存顶上，盒子端永不空白
+    try:
+        rows = tmdb_rows(path, pg, tid.startswith("movie"))
+    except Exception as e:
+        print("[list] %s pg%s: %s" % (tid, pg, e))
+        rows = []
+    if rows:
+        with LIST_LOCK:
             LIST_CACHE[ck] = (now, rows)
+        with LIST_DISK_LOCK:
+            LIST_DISK[ck] = rows
+        save_lists()
+        return rows
+    with LIST_DISK_LOCK:
+        disk = LIST_DISK.get(ck)
+    return disk or []
+
+
+def tmdb_rows(path, pg, is_movie):
+    d = tmdb(path, page=pg)
+    rows = []
+    for it in (d.get("results") or []):
+        tid = it.get("id")
+        if not tid:
+            continue
+        title = it.get("title") if is_movie else it.get("name")
+        date = (it.get("release_date") if is_movie else it.get("first_air_date")) or ""
+        vote = it.get("vote_average") or 0
+        try:
+            vote_txt = "%.1f" % float(vote)
+        except Exception:
+            vote_txt = str(vote)
+        rows.append({
+            "vod_id": ("m" if is_movie else "t") + str(tid),
+            "vod_name": title or str(tid),
+            "vod_pic": tmdb_poster(it.get("poster_path")),
+            "vod_year": date[:4],
+            "vod_remarks": vote_txt + (" · 电影" if is_movie else " · 剧集"),
+            "vod_content": (it.get("overview") or "").strip(),
+        })
     return rows
+
+
+def warm_list(kind, pg):
+    try:
+        listing(kind, pg, block=True)
+    except Exception as e:
+        print("[warm] list %s/%s: %s" % (kind, pg, e))
+    finally:
+        LIST_WARMING.discard("list:%s:%s" % (kind, pg))
 
 
 # ---------------------------------------------------------------- tmdb
@@ -461,7 +551,7 @@ def detail_movie(tid, host):
         "vod_remarks": "电影 · %s" % ("已就绪" if cached else "首次播放需准备约 20 秒"),
         "vod_content": (d.get("overview") or "").strip(),
         "vod_play_from": "Cinejoy",
-        "vod_play_url": "正片$%s/play?k=%s" % (host, urllib.parse.quote(key)),
+        "vod_play_url": "正片$%s/play/%s.m3u8?k=%s" % (host, key.replace(":", "-"), urllib.parse.quote(key)),
     }
 
 
@@ -483,7 +573,7 @@ def detail_tv(tid, host):
             label = "S%02dE%02d" % (n, e)
             if names.get(e):
                 label += " " + names[e][:24]
-            parts.append("%s$%s/play?k=%s" % (label, host, urllib.parse.quote(key)))
+            parts.append("%s$%s/play/%s.m3u8?k=%s" % (label, host, key.replace(":", "-"), urllib.parse.quote(key)))
     if seasons:
         prefetch("tv:%s:%d:1" % (tid, seasons[0]["season_number"]),
                  "%s/watch/tv/%s/%d/1" % (SITE, tid, seasons[0]["season_number"]))
@@ -497,8 +587,8 @@ def detail_tv(tid, host):
         "vod_remarks": "剧集 · %d 季 %d 集" % (len(seasons), total_eps),
         "vod_content": (d.get("overview") or "").strip(),
         "vod_play_from": "Cinejoy",
-        "vod_play_url": "#".join(parts) if parts else "暂无$%s/play?k=%s" % (
-            host, urllib.parse.quote("tv:%s:1:1" % tid)),
+        "vod_play_url": "#".join(parts) if parts else "暂无$%s/play/tv-%s-1-1.m3u8?k=%s" % (
+            host, tid, urllib.parse.quote("tv:%s:1:1" % tid)),
     }
 
 
@@ -603,12 +693,9 @@ class Handler(BaseHTTPRequestHandler):
         ac = (q.get("ac", [""])[0] or "").lower()
         host = self.host()
         if ac == "list":
-            rows = []
-            for tid, name in CATS:
-                rows.append({"vod_id": "cat:" + tid, "vod_name": name, "vod_pic": "",
-                             "vod_remarks": ""})
-            rows += listing("movie", 1)[:20]
-            return self._json(self.pack(rows, with_class=True))
+            # 首屏绝不能阻塞（盒子等 ~10s 就 ANR/崩溃）：先给缓存，没有就后台抓
+            return self._json(self.pack(listing("movie-popular", 1, block=False)[:20],
+                                        with_class=True))
 
         if ac in ("flitter", "filter", "filters"):
             return self._json({"class": self.class_list(), "filters": {}})
@@ -622,17 +709,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(self.pack(items))
             t = q.get("t", ["movie"])[0]
             pg = q.get("pg", ["1"])[0]
-            kind = "tv" if t.startswith("tv") else "movie"
-            return self._json(self.pack(listing(kind, pg), with_class=True))
+            return self._json(self.pack(listing(t, pg, block=False), with_class=True))
 
         wd = q.get("wd", [""])[0]
         if wd:
             return self._json(self.pack([], with_class=True))
-        return self._json(self.pack(listing("movie", 1), with_class=True))
+        return self._json(self.pack(listing("movie-popular", 1, block=False), with_class=True))
 
     def class_list(self):
-        return [{"type_id": "movie", "type_name": "电影"},
-                {"type_id": "tv", "type_name": "剧集"}]
+        return [{"type_id": tid, "type_name": name} for tid, name, _ in CATS]
 
     def detail(self, vid, host):
         try:
@@ -711,24 +796,90 @@ def idle_watch(stop_evt):
                 print("[chrome] restart failed: %s" % e)
 
 
+class Tee(object):
+    def __init__(self, path):
+        self.f = open(path, "a", encoding="utf-8", buffering=1)
+        self.out = sys.__stdout__
+
+    def write(self, s):
+        try:
+            self.f.write(s)
+        except Exception:
+            pass
+        try:
+            self.out.write(s)
+        except Exception:
+            pass
+
+    def flush(self):
+        for x in (self.f, self.out):
+            try:
+                x.flush()
+            except Exception:
+                pass
+
+
 def main():
     port = 8083
+    log_path = ""
     for i, a in enumerate(sys.argv):
         if a == "--port" and i + 1 < len(sys.argv):
             port = int(sys.argv[i + 1])
+        if a == "--log" and i + 1 < len(sys.argv):
+            log_path = sys.argv[i + 1]
+    if log_path:
+        sys.stdout = sys.stderr = Tee(log_path)
+    try:
+        if socket.create_connection(("127.0.0.1", port), timeout=1):
+            print("[http] port %d already in use, another gateway is running" % port)
+            return 100
+    except Exception:
+        pass
+    print("cinejoy-gateway %s starting on 0.0.0.0:%d" % (VER, port))
     load_play()
+    load_lists()
     stop_evt = threading.Event()
     threading.Thread(target=idle_watch, args=(stop_evt,), daemon=True).start()
-    try:
-        CAP.start()
-    except Exception as e:
-        print("[chrome] initial start failed: %s" % e)
+    # 先开 HTTP：盒子连不上会让播放器直接把源判死 / 崩溃
     srv = ThreadingHTTPServer(("0.0.0.0", port), Handler)
-    print("cinejoy-gateway %s listening on 0.0.0.0:%d" % (VER, port))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    print("[http] listening")
+
+    def _boot():
+        # 首屏分类走 TMDB（0.3s），先把缓存灌好
+        for tid, _name, _p in CATS:
+            try:
+                rows = listing(tid, 1, block=True)
+                print("[warm] %s %d rows" % (tid, len(rows)))
+            except Exception as e:
+                print("[warm] %s: %s" % (tid, e))
+        # Chrome 只为「点播放后抓地址」而存在，后台慢慢起，别拖慢 HTTP
+        try:
+            CAP.start()
+        except Exception as e:
+            print("[chrome] initial start failed: %s" % e)
+        # 预抓热门前几条的播放地址（一条 20–30s，串行，失败不影响列表）
+        try:
+            rows = listing("movie-popular", 1, block=True)[:5]
+        except Exception:
+            rows = []
+        for r in rows:
+            vid = r.get("vod_id") or ""
+            if vid.startswith("m"):
+                key = "movie:" + vid[1:]
+                if not play_get(key):
+                    prefetch(key, "%s/watch/movie/%s" % (SITE, vid[1:]))
+                    time.sleep(1)
+
+    threading.Thread(target=_boot, daemon=True).start()
     try:
-        srv.serve_forever()
+        while True:
+            time.sleep(5)
+    except KeyboardInterrupt:
+        pass
     finally:
         save_play()
+        save_lists()
         CAP.stop()
 
 
