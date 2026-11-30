@@ -172,3 +172,27 @@ node tools\verify-urls.mjs tv18-standalone.json   # → 可达 632 | 失败 0
   8084 heroero（备用，DNS 兜底）。8083 cinejoy 已从配置摘除（冷启动 30–90s 超过播放器超时）。
 - **播放器约 10 秒就放弃且不重试**：任何"点播时才现抓播放地址"的方案（>10s）都必然失败，
   必须预解析 + 落盘缓存，或者干脆只做直链源。
+
+## 判定「做不了」之前必须先做这三件事（2026-11-30 教训）
+
+1. **搜别人做过没有**：GitHub 搜 \<站点名> downloader\ / \scraper\ / \<域名> yt-dlp\。
+   cinejoy 曾被我判死，实际 \ilyassyounes23/cinejoy-downloader\ 早就用「headless + CDP 抓 m3u8」解决。
+2. **测播放地址是否稳定**：同一片抓两次比 uuid；隔 30 分钟再请求一次。稳定 → 一次性抓取 + 永缓存。
+3. **看元数据能不能外包**：页面请求的第三方 API（如 TMDB \pi_key=\）能从网络事件里捞，季/集/简介 0.3s。
+
+只有「uuid 每次都变 + TTL < 5 分钟」或「抓取 > 60s 且成功率 < 50%」才可以把站点标为不可用。
+
+## 浏览器工具坑（都已实测）
+
+- \/json/list\ 取调试目标必须挑 \	ype == "page"\，否则连到扩展 background_page，\Page.navigate\ 报
+  \
+et::ERR_ABORTED\、零事件，看起来像被反调试封了。
+- \--dump-dom\ 必须带独立 \--user-data-dir\（否则秒退 0 字节）；SPA 上 \--headless=new\ 会挂 >90s，
+  老 \--headless\ 要 70s → **列表页改用已开的 CDP 浏览器读 outerHTML**（cinejoy 11.9s）。
+- 抓 m3u8 必须用 \Page.navigate\ 返回的 \loaderId\ 过滤事件，否则会读到上一页残留地址（假 0–1.4s 命中）。
+
+## 当前端口与源
+
+8080 spankbang / 8081 sexkbj / 8082 erome / **8083 cinejoy(v2)** / 8084 heroero；
+配置 371 源，前五条：spankbang-lan, sexkbj-lan, erome-lan, heroero-py, cinejoy-lan。
+cinejoy 的播放地址缓存写在 \	box-gateway\cinejoy_play.json\（抓一次永久有效，失效自动重抓）。
