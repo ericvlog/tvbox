@@ -47,7 +47,7 @@ LIST_TTL = 600
 LIST_CACHE = {}
 LIST_LOCK = threading.Lock()
 
-CAPTURE_TIMEOUT = 35
+CAPTURE_TIMEOUT = 45
 PREFETCH_ON_BOOT = [0]
 CAPTURE_LOCK = threading.Lock()          # one capture at a time
 CAPTURE_QUEUE = []
