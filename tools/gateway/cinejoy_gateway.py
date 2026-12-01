@@ -47,7 +47,7 @@ LIST_TTL = 600
 LIST_CACHE = {}
 LIST_LOCK = threading.Lock()
 
-CAPTURE_TIMEOUT = 50
+CAPTURE_TIMEOUT = 35
 PREFETCH_ON_BOOT = [0]
 CAPTURE_LOCK = threading.Lock()          # one capture at a time
 CAPTURE_QUEUE = []
@@ -330,6 +330,9 @@ class Capture(object):
 
 
 CAP = Capture()
+FAIL = {}
+FAIL_LOCK = threading.Lock()
+FAIL_TTL = 600
 
 
 def capture_play(key, watch_url, timeout=CAPTURE_TIMEOUT):
@@ -337,7 +340,17 @@ def capture_play(key, watch_url, timeout=CAPTURE_TIMEOUT):
     cached = play_get(key)
     if cached:
         return cached
-    with CAPTURE_LOCK:
+    # 抓不到的片记住 10 分钟：否则播放器每重试一次就多烧 50s CPU（曾把整机拖死）
+    with FAIL_LOCK:
+        bad = FAIL.get(key)
+    if bad and time.time() - bad < FAIL_TTL:
+        print("[cap] %s skip (failed %.0fs ago)" % (key, time.time() - bad))
+        return None
+    # 全局只允许一个 Chrome：正在抓的时候，别的片直接失败，不排队（排队会拖死播放器）
+    if not CAPTURE_LOCK.acquire(False):
+        print("[cap] %s busy, skip" % key)
+        return None
+    try:
         cached = play_get(key)
         if cached:
             return cached
@@ -346,12 +359,14 @@ def capture_play(key, watch_url, timeout=CAPTURE_TIMEOUT):
             url = CAP.capture(watch_url, timeout=timeout)
         except Exception as e:
             print("[cap] %s failed: %s" % (key, e))
-            return None
+            url = None
         if url:
             play_set(key, url)
             print("[cap] %s %.1fs %s" % (key, time.time() - t0, url[:90]))
         else:
-            print("[cap] %s %.1fs no m3u8" % (key, time.time() - t0))
+            with FAIL_LOCK:
+                FAIL[key] = time.time()
+            print("[cap] %s %.1fs no m3u8 (muted 10min)" % (key, time.time() - t0))
         return url
 
 
