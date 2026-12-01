@@ -719,15 +719,28 @@ def detail_movie(tid, host):
     play_url = plain
     try:
         w, h, label = probe_quality(cached) if cached else (0, 0, "")
+        has_sub = False
+        if SUBS_ON[0]:
+            try:
+                has_sub = bool(pick_sub(subs_for("movie", tid)))
+            except Exception:
+                has_sub = False
         if label:
             top_name = "4K" if int(label) >= 2000 else label + "P"
-            from_line = "Cinejoy·%s$$$Cinejoy·自适应" % top_name
-            play_url = ("原画(%s)$%s/play/%s.m3u8?k=%s&q=%s$$$自适应$%s/play/%s.m3u8?k=%s") % (
-                top_name, host, key.replace(":", "-"), urllib.parse.quote(key), label,
-                host, key.replace(":", "-"), urllib.parse.quote(key))
-        if SUBS_ON[0] and pick_sub(subs_for("movie", tid)):
-            from_line = from_line + "$$$Cinejoy·中文字幕"
-            play_url = play_url + "$$$正片(字幕)$%s/play/%s.m3u8?k=%s&subs=zh" % (
+            if has_sub:
+                from_line = "Cinejoy·%s+中文字幕$$$Cinejoy·自适应" % top_name
+                play_url = ("原画(%s·中文字幕)$%s/play/%s.m3u8?k=%s&q=%s&subs=zh$$$自适应$%s/play/%s.m3u8?k=%s") % (
+                    top_name, host, key.replace(":", "-"), urllib.parse.quote(key), label,
+                    host, key.replace(":", "-"), urllib.parse.quote(key))
+            else:
+                from_line = "Cinejoy·%s$$$Cinejoy·自适应" % top_name
+                play_url = ("原画(%s)$%s/play/%s.m3u8?k=%s&q=%s$$$自适应$%s/play/%s.m3u8?k=%s") % (
+                    top_name, host, key.replace(":", "-"), urllib.parse.quote(key), label,
+                    host, key.replace(":", "-"), urllib.parse.quote(key))
+        elif has_sub:
+            from_line = "Cinejoy·中文字幕$$$Cinejoy"
+            play_url = ("正片(字幕)$%s/play/%s.m3u8?k=%s&subs=zh$$$正片$%s/play/%s.m3u8?k=%s") % (
+                host, key.replace(":", "-"), urllib.parse.quote(key),
                 host, key.replace(":", "-"), urllib.parse.quote(key))
     except Exception as e:
         print("[sub] detail_movie %s: %s" % (tid, e))
