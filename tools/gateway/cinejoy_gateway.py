@@ -224,6 +224,17 @@ class Capture(object):
             return False
         return self.proc.poll() is None
 
+    def kill_quiet(self):
+        """抢占用：直接杀 Chrome，不取锁（抓取线程会自己收尾并释放槽位）。"""
+        proc = self.proc
+        if not proc:
+            return
+        try:
+            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                           capture_output=True)
+        except Exception:
+            pass
+
     # -- cdp
     def _send(self, method, params=None):
         self.mid += 1
@@ -290,21 +301,29 @@ class Capture(object):
             print("[dom] %s gave up after %.1fs (%d bytes)" % (url, time.time() - t0, len(last)))
             return last
 
-    def capture(self, watch_url, timeout=CAPTURE_TIMEOUT):
+    def capture(self, watch_url, timeout=CAPTURE_TIMEOUT, abort=None):
+        t_start = time.time()
         with self.lock:
             if not self.alive():
                 self.stop()
                 self.start()
+            left = max(5.0, timeout - (time.time() - t_start))
             mid = self._send("Page.navigate", {"url": watch_url})
-            resp = self._wait(mid, timeout=20) or {}
+            resp = self._wait(mid, timeout=min(20.0, left)) or {}
             loader = ((resp.get("result") or {}).get("loaderId")) or ""
-            deadline = time.time() + timeout
+            deadline = t_start + timeout
             best = None
             while time.time() < deadline:
+                if abort and abort():
+                    print("[cap] preempted")
+                    return None
                 try:
                     self.ws.settimeout(1.0)
                     raw = self.ws.recv()
                 except Exception:
+                    if abort and abort():
+                        print("[cap] preempted")
+                        return None
                     continue
                 if '"method"' not in raw:
                     continue
@@ -330,6 +349,9 @@ class Capture(object):
 
 
 CAP = Capture()
+GEN = [0]
+GEN_KEY = [""]
+GEN_LOCK = threading.Lock()
 FAIL = {}
 FAIL_LOCK = threading.Lock()
 FAIL_TTL = 600
@@ -346,9 +368,23 @@ def capture_play(key, watch_url, timeout=CAPTURE_TIMEOUT):
     if bad and time.time() - bad < FAIL_TTL:
         print("[cap] %s skip (failed %.0fs ago)" % (key, time.time() - bad))
         return None
-    # 全局只允许一个 Chrome：正在抓的时候，别的片直接失败，不排队（排队会拖死播放器）
+    # 最新点击优先：正在抓别的片 → 抢占（杀掉那个 Chrome），只抓你现在点的这部
+    with GEN_LOCK:
+        GEN[0] += 1
+        my_gen = GEN[0]
+        prev_key = GEN_KEY[0]
+        GEN_KEY[0] = key
     if not CAPTURE_LOCK.acquire(False):
-        print("[cap] %s busy, skip" % key)
+        print("[cap] %s preempting %s" % (key, prev_key or "?"))
+        CAP.kill_quiet()
+        if not CAPTURE_LOCK.acquire(timeout=15):
+            print("[cap] %s slot busy, skip" % key)
+            return None
+    with GEN_LOCK:
+        stale = GEN[0] != my_gen
+    if stale:
+        CAPTURE_LOCK.release()
+        print("[cap] %s superseded by a newer click, skip" % key)
         return None
     try:
         cached = play_get(key)
@@ -356,13 +392,16 @@ def capture_play(key, watch_url, timeout=CAPTURE_TIMEOUT):
             return cached
         t0 = time.time()
         try:
-            url = CAP.capture(watch_url, timeout=timeout)
+            url = CAP.capture(watch_url, timeout=timeout,
+                              abort=lambda: GEN[0] != my_gen)
         except Exception as e:
             print("[cap] %s failed: %s" % (key, e))
             url = None
         if url:
             play_set(key, url)
             print("[cap] %s %.1fs %s" % (key, time.time() - t0, url[:90]))
+        elif GEN[0] != my_gen:
+            print("[cap] %s preempted, not marking failed" % key)
         else:
             with FAIL_LOCK:
                 FAIL[key] = time.time()
