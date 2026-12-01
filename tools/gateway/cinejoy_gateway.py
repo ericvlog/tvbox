@@ -368,6 +368,8 @@ def capture_play(key, watch_url, timeout=CAPTURE_TIMEOUT):
                 FAIL[key] = time.time()
             print("[cap] %s %.1fs no m3u8 (muted 10min)" % (key, time.time() - t0))
         return url
+    finally:
+        CAPTURE_LOCK.release()
 
 
 def prefetch(key, watch_url):
