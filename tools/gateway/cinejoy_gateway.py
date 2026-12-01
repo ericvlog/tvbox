@@ -370,6 +370,7 @@ GEN_LOCK = threading.Lock()
 FAIL = {}
 FAIL_LOCK = threading.Lock()
 FAIL_TTL = 120
+TV_Q = [""]
 
 
 def capture_play(key, watch_url, timeout=CAPTURE_TIMEOUT, force=False):
@@ -415,6 +416,14 @@ def capture_play(key, watch_url, timeout=CAPTURE_TIMEOUT, force=False):
         if url:
             play_set(key, url)
             print("[cap] %s %.1fs %s" % (key, time.time() - t0, url[:90]))
+            if key.startswith("tv:"):
+                try:
+                    q = probe_quality(url)[2]
+                    if q and q != TV_Q[0]:
+                        TV_Q[0] = q
+                        print("[q] tv top quality -> %sp" % q)
+                except Exception as e:
+                    print("[q] tv probe: %s" % e)
         elif GEN[0] != my_gen:
             print("[cap] %s preempted, not marking failed" % key)
         else:
@@ -709,15 +718,13 @@ def detail_movie(tid, host):
     from_line = "Cinejoy"
     play_url = plain
     try:
-        w, h = probe_quality(cached) if cached else (0, 0)
-        if w >= 3000:
-            from_line = "Cinejoy$$$Cinejoy·原画4K"
-            play_url = plain + "$$$原画(4K)$%s/play/%s.m3u8?k=%s&q=2160" % (
+        w, h, label = probe_quality(cached) if cached else (0, 0, "")
+        if label:
+            top_name = "4K" if int(label) >= 2000 else label + "P"
+            from_line = "Cinejoy·%s$$$Cinejoy·自适应" % top_name
+            play_url = ("原画(%s)$%s/play/%s.m3u8?k=%s&q=%s$$$自适应$%s/play/%s.m3u8?k=%s") % (
+                top_name, host, key.replace(":", "-"), urllib.parse.quote(key), label,
                 host, key.replace(":", "-"), urllib.parse.quote(key))
-        elif h >= 1000:
-            from_line = "Cinejoy$$$Cinejoy·原画%dP" % h
-            play_url = plain + "$$$原画(%dP)$%s/play/%s.m3u8?k=%s&q=%d" % (
-                h, host, key.replace(":", "-"), urllib.parse.quote(key), h)
         if SUBS_ON[0] and pick_sub(subs_for("movie", tid)):
             from_line = from_line + "$$$Cinejoy·中文字幕"
             play_url = play_url + "$$$正片(字幕)$%s/play/%s.m3u8?k=%s&subs=zh" % (
@@ -742,6 +749,19 @@ def detail_tv(tid, host):
     seasons = [s for s in (d.get("seasons") or [])
                if (s.get("season_number") or 0) > 0 and (s.get("episode_count") or 0) > 0]
     parts = []
+    parts_auto = []
+    if not TV_Q[0]:
+        try:
+            for ck in list(PLAY.keys()):
+                if ck.startswith("tv:%s:" % tid):
+                    rec = PLAY.get(ck) or {}
+                    q = probe_quality(rec.get("m3u8") or "")[2]
+                    if q:
+                        TV_Q[0] = q
+                        print("[q] tv top quality from cache -> %sp" % q)
+                    break
+        except Exception as e:
+            print("[q] tv cache probe: %s" % e)
     for s in seasons:
         n = s["season_number"]
         cnt = int(s["episode_count"])
@@ -755,11 +775,19 @@ def detail_tv(tid, host):
             label = "S%02dE%02d" % (n, e)
             if names.get(e):
                 label += " " + names[e][:24]
-            parts.append("%s$%s/play/%s.m3u8?k=%s" % (label, host, key.replace(":", "-"), urllib.parse.quote(key)))
+            slug = key.replace(":", "-")
+            qk = urllib.parse.quote(key)
+            parts.append("%s$%s/play/%s.m3u8?k=%s&q=%s" % (label, host, slug, qk, TV_Q[0] or "0"))
+            parts_auto.append("%s$%s/play/%s.m3u8?k=%s" % (label, host, slug, qk))
     if seasons:
         prefetch("tv:%s:%d:1" % (tid, seasons[0]["season_number"]),
                  "%s/watch/tv/%s/%d/1" % (SITE, tid, seasons[0]["season_number"]))
     total_eps = sum(int(s["episode_count"]) for s in seasons)
+    play_from = "Cinejoy"
+    play_url = "#".join(parts_auto) if parts_auto else ""
+    if TV_Q[0]:
+        play_from = "Cinejoy·最高画质$$$Cinejoy·自适应"
+        play_url = "#".join(parts) + "$$$" + "#".join(parts_auto)
     return {
         "vod_id": "t" + tid,
         "vod_name": d.get("name") or d.get("original_name") or tid,
@@ -768,8 +796,8 @@ def detail_tv(tid, host):
         "vod_area": ",".join(d.get("origin_country") or []),
         "vod_remarks": "剧集 · %d 季 %d 集" % (len(seasons), total_eps),
         "vod_content": (d.get("overview") or "").strip(),
-        "vod_play_from": "Cinejoy",
-        "vod_play_url": "#".join(parts) if parts else "暂无$%s/play/tv-%s-1-1.m3u8?k=%s" % (
+        "vod_play_from": play_from,
+        "vod_play_url": play_url or "暂无$%s/play/tv-%s-1-1.m3u8?k=%s" % (
             host, tid, urllib.parse.quote("tv:%s:1:1" % tid)),
     }
 
@@ -848,21 +876,34 @@ QCACHE_LOCK = threading.Lock()
 
 
 def probe_quality(m3u8):
-    """返回 (最大宽, 最大高)，拿不到返回 (0, 0)。"""
+    """返回 (最大宽, 最大高, 清晰度标签如 '2160'/'1080')；拿不到返回 (0,0,'')。"""
     if not m3u8:
-        return (0, 0)
+        return (0, 0, "")
     with QCACHE_LOCK:
         got = QCACHE.get(m3u8)
     if got is not None:
         return got
-    res = (0, 0)
+    res = (0, 0, "")
     try:
         st, body, _h = http_get(m3u8, timeout=15, referer=SITE + "/", origin=SITE,
                                 want_status=True)
         if st == 200:
-            pairs = re.findall(r"RESOLUTION=(\d+)x(\d+)", body.decode("utf-8", "ignore"))
-            if pairs:
-                res = max(((int(a), int(b)) for a, b in pairs), key=lambda p: p[0])
+            text = body.decode("utf-8", "ignore")
+            lines = text.splitlines()
+            best = (0, 0, "")
+            for i, ln in enumerate(lines):
+                if not ln.strip().startswith("#EXT-X-STREAM-INF"):
+                    continue
+                m = re.search(r"RESOLUTION=(\d+)x(\d+)", ln)
+                if not m:
+                    continue
+                uri = lines[i + 1].strip() if i + 1 < len(lines) else ""
+                lm = re.search(r"(\d{3,4})p", uri)
+                label = lm.group(1) if lm else ""
+                cand = (int(m.group(1)), int(m.group(2)), label)
+                if cand[0] > best[0]:
+                    best = cand
+            res = best
     except Exception as e:
         print("[q] probe %s: %s" % (m3u8[:60], e))
     with QCACHE_LOCK:
@@ -871,7 +912,7 @@ def probe_quality(m3u8):
 
 
 def max_quality(m3u8):
-    return probe_quality(m3u8)[0]
+    return probe_quality(m3u8)[2]
 
 
 # ---------------------------------------------------------------- http server
