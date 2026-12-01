@@ -352,6 +352,21 @@ CAP = Capture()
 GEN = [0]
 GEN_KEY = [""]
 GEN_LOCK = threading.Lock()
+
+
+def cleanup_orphan_browsers():
+    """启动时清掉上一次残留的抓取浏览器（每个约 9-10 个进程，不清会越攒越多）。"""
+    try:
+        ps = ("Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" | "
+              "Where-Object { $_.CommandLine -like '*cj_cap_*' } | "
+              "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }")
+        subprocess.run(["powershell", "-NoProfile", "-Command", ps],
+                       capture_output=True, timeout=30)
+        print("[chrome] cleaned orphan capture browsers")
+    except Exception as e:
+        print("[chrome] cleanup skipped: %s" % e)
+GEN_KEY = [""]
+GEN_LOCK = threading.Lock()
 FAIL = {}
 FAIL_LOCK = threading.Lock()
 FAIL_TTL = 600
@@ -919,6 +934,7 @@ def main():
             except Exception as e:
                 print("[warm] %s: %s" % (tid, e))
         # Chrome 只为「点播放后抓地址」而存在，后台慢慢起，别拖慢 HTTP
+        cleanup_orphan_browsers()
         try:
             CAP.start()
         except Exception as e:
