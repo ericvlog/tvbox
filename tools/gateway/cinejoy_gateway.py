@@ -603,6 +603,63 @@ def warm_list(kind, pg):
         LIST_WARMING.discard("list:%s:%s" % (kind, pg))
 
 
+# ---------------------------------------------------------------- subtitles
+SUBS = {}                 # (kind, tmdb) -> (ts, [items])
+SUBS_LOCK = threading.Lock()
+SUBS_TTL = 6 * 3600
+SUBS_ON = [True]          # 是否在详情里给「带字幕」线路
+
+
+def subs_for(kind, tmdb_id):
+    """List subtitle tracks for one title (cached 6h)."""
+    ck = (kind, str(tmdb_id))
+    with SUBS_LOCK:
+        got = SUBS.get(ck)
+    if got and time.time() - got[0] < SUBS_TTL:
+        return got[1]
+    url = "https://subs2.wing.st/subtitles?type=%s&tmdb=%s" % (kind, tmdb_id)
+    items = []
+    try:
+        st, body, _h = http_get(url, timeout=20, referer=SITE + "/", origin=SITE,
+                            want_status=True)
+        if st == 200:
+            items = json.loads(body.decode("utf-8", "ignore")).get("subtitles") or []
+    except Exception as e:
+        print("[sub] list %s/%s failed: %s" % (kind, tmdb_id, e))
+    with SUBS_LOCK:
+        SUBS[ck] = (time.time(), items)
+    print("[sub] %s/%s -> %d tracks" % (kind, tmdb_id, len(items)))
+    return items
+
+
+def pick_sub(items, lang="zh"):
+    lang = (lang or "zh").lower()
+    exact = [i for i in items if (i.get("language") or "").lower() == lang]
+    if exact:
+        # 中文优先挑名字里没有英文语种的（shegu 的译制轨），否则按顺序
+        return exact[0]
+    if lang.startswith("zh"):
+        zh = [i for i in items if "chinese" in (i.get("display") or "").lower()]
+        if zh:
+            return zh[0]
+    return None
+
+
+def srt_to_vtt(text):
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    out = ["WEBVTT", ""]
+    for i, raw in enumerate(lines):
+        s = raw.strip()
+        nxt = lines[i + 1].strip() if i + 1 < len(lines) else ""
+        if s.isdigit() and "-->" in nxt:      # 去掉 srt 的序号行
+            continue
+        if "-->" in s:
+            out.append(s.replace(",", "."))
+        else:
+            out.append(raw)
+    return "\n".join(out)
+
+
 # ---------------------------------------------------------------- tmdb
 def tmdb(path, **params):
     params["api_key"] = TMDB_KEY[0]
@@ -622,6 +679,17 @@ def detail_movie(tid, host):
     cached = play_get(key)
     if not cached:
         prefetch(key, watch)
+    plain = "正片$%s/play/%s.m3u8?k=%s" % (host, key.replace(":", "-"),
+                                          urllib.parse.quote(key))
+    from_line = "Cinejoy"
+    play_url = plain
+    try:
+        if SUBS_ON[0] and pick_sub(subs_for("movie", tid)):
+            from_line = "Cinejoy$$$Cinejoy·中文字幕"
+            play_url = plain + "$$$正片(字幕)$%s/play/%s.m3u8?k=%s&subs=zh" % (
+                host, key.replace(":", "-"), urllib.parse.quote(key))
+    except Exception as e:
+        print("[sub] detail_movie %s: %s" % (tid, e))
     return {
         "vod_id": "m" + tid,
         "vod_name": d.get("title") or d.get("original_title") or tid,
@@ -630,8 +698,8 @@ def detail_movie(tid, host):
         "vod_area": ",".join([c.get("name", "") for c in (d.get("production_countries") or [])][:2]),
         "vod_remarks": "电影 · %s" % ("已就绪" if cached else "首次播放需准备约 20 秒"),
         "vod_content": (d.get("overview") or "").strip(),
-        "vod_play_from": "Cinejoy",
-        "vod_play_url": "正片$%s/play/%s.m3u8?k=%s" % (host, key.replace(":", "-"), urllib.parse.quote(key)),
+        "vod_play_from": from_line,
+        "vod_play_url": play_url,
     }
 
 
@@ -762,7 +830,11 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/hls":
             return self.hls(q.get("u", [""])[0])
         if p.startswith("/play"):
-            return self.play(q.get("k", [""])[0])
+            return self.play(q)
+        if p == "/sub":
+            return self.sub(q)
+        if p == "/subs.m3u8":
+            return self.subs_playlist(q)
         if p.startswith("/api.php/provide/vod"):
             return self.api(q)
         if p == "/debug":
@@ -821,8 +893,9 @@ class Handler(BaseHTTPRequestHandler):
             body["filters"] = {}
         return body
 
-    def play(self, key):
-        key = urllib.parse.unquote(key or "")
+    def play(self, q):
+        key = urllib.parse.unquote((q.get("k", [""])[0]) or "")
+        subs = (q.get("subs", [""])[0] or "").strip().lower()
         if not key:
             return self._send(404, "missing k", "text/plain; charset=utf-8")
         if key.startswith("movie:"):
@@ -846,7 +919,63 @@ class Handler(BaseHTTPRequestHandler):
             save_play()
             return self._send(502, "playlist expired, retry", "text/plain; charset=utf-8")
         out = rewrite_playlist(body.decode("utf-8", "ignore"), m3u8, self.host())
+        if subs:
+            out = self.inject_subs(out.decode("utf-8", "ignore"), key, subs,
+                                   self.host()).encode("utf-8")
         self._send(200, out, "application/vnd.apple.mpegurl")
+
+    def inject_subs(self, text, key, lang, host):
+        """给主清单挂一条 HLS 字幕轨（EXT-X-MEDIA + SUBTITLES 属性）。"""
+        sub_uri = "%s/subs.m3u8?k=%s&lang=%s" % (
+            host, urllib.parse.quote(key, safe=""), urllib.parse.quote(lang))
+        name = {"zh": "中文", "en": "English"}.get(lang, lang)
+        media = ('#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="%s",LANGUAGE="%s",'
+                 'DEFAULT=YES,AUTOSELECT=YES,FORCED=NO,URI="%s"') % (name, lang, sub_uri)
+        lines, inserted = [], False
+        for ln in text.splitlines():
+            s = ln.strip()
+            if s.startswith("#EXT-X-STREAM-INF") and "SUBTITLES=" not in s:
+                ln = s + ',SUBTITLES="subs"'
+                s = ln
+            lines.append(ln)
+            if not inserted and s.startswith("#EXTM3U"):
+                lines.append(media)
+                inserted = True
+        return "\n".join(lines) + "\n"
+
+    def sub(self, q):
+        key = urllib.parse.unquote((q.get("k", [""])[0]) or "")
+        lang = (q.get("lang", ["zh"])[0] or "zh").lower()
+        if key.startswith("movie:"):
+            kind, tid = "movie", key.split(":")[1]
+        elif key.startswith("tv:"):
+            kind, tid = "tv", key.split(":")[1]
+        else:
+            return self._send(400, "bad k", "text/plain; charset=utf-8")
+        item = pick_sub(subs_for(kind, tid), lang)
+        if not item:
+            return self._send(404, "no subtitle", "text/plain; charset=utf-8")
+        try:
+            st, body, _h = http_get(item["url"], timeout=30, referer=SITE + "/",
+                                origin=SITE, want_status=True)
+            if st != 200:
+                return self._send(502, "sub fetch %s" % st, "text/plain; charset=utf-8")
+            vtt = srt_to_vtt(body.decode("utf-8-sig", "ignore"))
+        except Exception as e:
+            return self._send(502, "sub error %s" % e, "text/plain; charset=utf-8")
+        print("[sub] %s %s %.0f B (%s)" % (key, lang, len(vtt), item.get("display", "")[:40]))
+        self._send(200, vtt, "text/vtt; charset=utf-8")
+
+    def subs_playlist(self, q):
+        key = urllib.parse.unquote((q.get("k", [""])[0]) or "")
+        lang = (q.get("lang", ["zh"])[0] or "zh").lower()
+        url = "%s/sub?k=%s&lang=%s" % (self.host(),
+                                       urllib.parse.quote(key, safe=""),
+                                       urllib.parse.quote(lang))
+        body = ("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:7200\n"
+                "#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n"
+                "#EXTINF:7200.0,\n%s\n#EXT-X-ENDLIST\n") % url
+        self._send(200, body, "application/vnd.apple.mpegurl")
 
     def hls(self, url):
         url = urllib.parse.unquote(url or "")
