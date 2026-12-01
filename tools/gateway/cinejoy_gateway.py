@@ -709,9 +709,18 @@ def detail_movie(tid, host):
     from_line = "Cinejoy"
     play_url = plain
     try:
+        w, h = probe_quality(cached) if cached else (0, 0)
+        if w >= 3000:
+            from_line = "Cinejoy$$$Cinejoy·原画4K"
+            play_url = plain + "$$$原画(4K)$%s/play/%s.m3u8?k=%s&q=2160" % (
+                host, key.replace(":", "-"), urllib.parse.quote(key))
+        elif h >= 1000:
+            from_line = "Cinejoy$$$Cinejoy·原画%dP" % h
+            play_url = plain + "$$$原画(%dP)$%s/play/%s.m3u8?k=%s&q=%d" % (
+                h, host, key.replace(":", "-"), urllib.parse.quote(key), h)
         if SUBS_ON[0] and pick_sub(subs_for("movie", tid)):
-            from_line = "Cinejoy$$$Cinejoy·中文字幕"
-            play_url = plain + "$$$正片(字幕)$%s/play/%s.m3u8?k=%s&subs=zh" % (
+            from_line = from_line + "$$$Cinejoy·中文字幕"
+            play_url = play_url + "$$$正片(字幕)$%s/play/%s.m3u8?k=%s&subs=zh" % (
                 host, key.replace(":", "-"), urllib.parse.quote(key))
     except Exception as e:
         print("[sub] detail_movie %s: %s" % (tid, e))
@@ -793,6 +802,76 @@ def looks_like_playlist(body, url, ctype):
     if url.split("?")[0].lower().endswith(".m3u8"):
         return True
     return body[:64].lstrip().startswith(b"#EXTM3U")
+
+
+def filter_quality(text, want):
+    """want=2160/4k 时保留分辨率最大的那条；否则按高度精确匹配。"""
+    want = (want or "").lower().replace("p", "").strip()
+    rows = []           # (w, h, uri)
+    lines = text.splitlines()
+    for i, ln in enumerate(lines):
+        if ln.strip().startswith("#EXT-X-STREAM-INF"):
+            m = re.search(r"RESOLUTION=(\d+)x(\d+)", ln)
+            uri = lines[i + 1].strip() if i + 1 < len(lines) else ""
+            if m:
+                rows.append((int(m.group(1)), int(m.group(2)), uri))
+    if not rows:
+        return text
+    if want in ("2160", "4k", "uhd") or (want.isdigit() and int(want) >= 2000):
+        target = max(rows, key=lambda r: r[0])[2]
+    else:
+        labelled = [r for r in rows if ("%sp" % want) in r[2]]
+        if labelled:
+            target = labelled[0][2]
+        else:
+            exact = [r for r in rows if str(r[1]) == want or str(r[0]) == want]
+            target = (exact[0][2] if exact else max(rows, key=lambda r: r[0])[2])
+    out = []
+    for i, ln in enumerate(lines):
+        s = ln.strip()
+        if not s:
+            continue
+        if s.startswith("#EXT-X-STREAM-INF"):
+            m = re.search(r"RESOLUTION=(\d+)x(\d+)", s)
+            uri = lines[i + 1].strip() if i + 1 < len(lines) else ""
+            if m and uri == target:
+                out.append(s)
+                out.append(uri)
+            continue
+        if s.startswith(("#EXTM3U", "#EXT-X-VERSION", "#EXT-X-INDEPENDENT", "#EXT-X-MEDIA")):
+            out.append(s)
+    return "\n".join(x for x in out if x) + "\n"
+
+
+QCACHE = {}
+QCACHE_LOCK = threading.Lock()
+
+
+def probe_quality(m3u8):
+    """返回 (最大宽, 最大高)，拿不到返回 (0, 0)。"""
+    if not m3u8:
+        return (0, 0)
+    with QCACHE_LOCK:
+        got = QCACHE.get(m3u8)
+    if got is not None:
+        return got
+    res = (0, 0)
+    try:
+        st, body, _h = http_get(m3u8, timeout=15, referer=SITE + "/", origin=SITE,
+                                want_status=True)
+        if st == 200:
+            pairs = re.findall(r"RESOLUTION=(\d+)x(\d+)", body.decode("utf-8", "ignore"))
+            if pairs:
+                res = max(((int(a), int(b)) for a, b in pairs), key=lambda p: p[0])
+    except Exception as e:
+        print("[q] probe %s: %s" % (m3u8[:60], e))
+    with QCACHE_LOCK:
+        QCACHE[m3u8] = res
+    return res
+
+
+def max_quality(m3u8):
+    return probe_quality(m3u8)[0]
 
 
 # ---------------------------------------------------------------- http server
@@ -952,6 +1031,9 @@ class Handler(BaseHTTPRequestHandler):
         if subs:
             out = self.inject_subs(out.decode("utf-8", "ignore"), key, subs,
                                    self.host()).encode("utf-8")
+        q_ = (q.get("q", [""])[0] or "").strip()
+        if q_:
+            out = filter_quality(out.decode("utf-8", "ignore"), q_).encode("utf-8")
         self._send(200, out, "application/vnd.apple.mpegurl")
 
     def inject_subs(self, text, key, lang, host):
