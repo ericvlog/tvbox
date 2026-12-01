@@ -411,6 +411,7 @@ class Browser:
                 self._call("Runtime.enable")
                 self._call("Page.enable")
                 self._block_heavy()
+                self._hide_window()
                 print("[chrome] attached to existing browser on port %d" % self.port)
                 return self.alive()
             except Exception:
