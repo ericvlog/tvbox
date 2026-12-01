@@ -47,7 +47,7 @@ LIST_TTL = 600
 LIST_CACHE = {}
 LIST_LOCK = threading.Lock()
 
-CAPTURE_TIMEOUT = 45
+CAPTURE_TIMEOUT = 60
 PREFETCH_ON_BOOT = [0]
 CAPTURE_LOCK = threading.Lock()          # one capture at a time
 CAPTURE_QUEUE = []
@@ -369,10 +369,10 @@ GEN_KEY = [""]
 GEN_LOCK = threading.Lock()
 FAIL = {}
 FAIL_LOCK = threading.Lock()
-FAIL_TTL = 600
+FAIL_TTL = 120
 
 
-def capture_play(key, watch_url, timeout=CAPTURE_TIMEOUT):
+def capture_play(key, watch_url, timeout=CAPTURE_TIMEOUT, force=False):
     """Capture (or reuse) the playlist for one title."""
     cached = play_get(key)
     if cached:
@@ -380,7 +380,7 @@ def capture_play(key, watch_url, timeout=CAPTURE_TIMEOUT):
     # 抓不到的片记住 10 分钟：否则播放器每重试一次就多烧 50s CPU（曾把整机拖死）
     with FAIL_LOCK:
         bad = FAIL.get(key)
-    if bad and time.time() - bad < FAIL_TTL:
+    if (not force) and bad and time.time() - bad < FAIL_TTL:
         print("[cap] %s skip (failed %.0fs ago)" % (key, time.time() - bad))
         return None
     # 最新点击优先：正在抓别的片 → 抢占（杀掉那个 Chrome），只抓你现在点的这部
@@ -424,6 +424,31 @@ def capture_play(key, watch_url, timeout=CAPTURE_TIMEOUT):
         return url
     finally:
         CAPTURE_LOCK.release()
+
+
+SLOW_JOBS = set()
+SLOW_LOCK = threading.Lock()
+
+
+def schedule_slow_retry(key, watch_url):
+    """抓不到不一定没源：后台再用 120 秒抓一次，成了下次点播就秒开。"""
+    with SLOW_LOCK:
+        if key in SLOW_JOBS:
+            return
+        SLOW_JOBS.add(key)
+
+    def run():
+        try:
+            print("[cap] %s slow retry (120s)" % key)
+            url = capture_play(key, watch_url, timeout=120, force=True)
+            print("[cap] %s slow retry -> %s" % (key, "ok" if url else "still nothing"))
+        except Exception as e:
+            print("[cap] %s slow retry failed: %s" % (key, e))
+        finally:
+            with SLOW_LOCK:
+                SLOW_JOBS.discard(key)
+
+    threading.Thread(target=run, daemon=True).start()
 
 
 def prefetch(key, watch_url):
@@ -896,6 +921,10 @@ class Handler(BaseHTTPRequestHandler):
     def play(self, q):
         key = urllib.parse.unquote((q.get("k", [""])[0]) or "")
         subs = (q.get("subs", [""])[0] or "").strip().lower()
+        if q.get("retry"):
+            with FAIL_LOCK:
+                FAIL.pop(key, None)
+            print("[cap] %s manual retry" % key)
         if not key:
             return self._send(404, "missing k", "text/plain; charset=utf-8")
         if key.startswith("movie:"):
@@ -909,6 +938,7 @@ class Handler(BaseHTTPRequestHandler):
 
         m3u8 = play_get(key) or capture_play(key, watch)
         if not m3u8:
+            schedule_slow_retry(key, watch)
             return self._send(502, "capture failed, retry in a few seconds",
                               "text/plain; charset=utf-8")
         st, body, hdr = http_get(m3u8, referer=SITE + "/", origin=SITE, want_status=True)
