@@ -45,6 +45,14 @@
       "quickSearch": 1
     },
     {
+      "key": "fullx-py",
+      "name": "FullX[py]",
+      "type": 3,
+      "api": "https://raw.githubusercontent.com/ericvlog/tvbox/main/tools/fullx.py",
+      "searchable": 1,
+      "quickSearch": 1
+    },
+    {
       "key": "cinejoy-lan",
       "name": "Cinejoy[网关]",
       "type": 1,
