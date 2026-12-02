@@ -363,6 +363,21 @@ def prefetch(rows, limit=10):
     return n
 
 
+def warmup():
+    """prefetch first pages so the box's first list request is fast"""
+    time.sleep(3)
+    for tid in ("latest", "genre/korea", "genre/eng-sub"):
+        for pg in (1, 2):
+            try:
+                url = list_url(tid, pg)
+                rows = rows_from_list(cached_page(url))
+                log("[warm] %s pg%d %d rows" % (tid, pg, len(rows)))
+                prefetch(rows, 6)
+            except Exception as e:
+                log("[warm] %s pg%d failed: %s" % (tid, pg, e))
+    log("[warm] done")
+
+
 def queue_worker():
     while True:
         QUEUE_EVT.wait(5.0)
@@ -419,6 +434,30 @@ def rows_from_list(html):
     return out
 
 
+LIST_CACHE = {}
+LIST_LOCK = threading.Lock()
+LIST_TTL = 300
+
+
+def cached_page(url, ttl=LIST_TTL):
+    """HTML page cache: serve fresh copy, refresh in background when stale."""
+    now = time.time()
+    with LIST_LOCK:
+        rec = LIST_CACHE.get(url)
+    if rec and now - rec[0] < ttl:
+        return rec[1]
+    try:
+        html = text(url, timeout=12)
+    except Exception as e:
+        if rec:
+            log("page %s failed, serving stale: %s" % (url[-40:], e))
+            return rec[1]
+        raise
+    with LIST_LOCK:
+        LIST_CACHE[url] = (now, html)
+    return html
+
+
 def list_url(tid, pg):
     pg = max(1, int(pg or 1))
     if tid in ("latest", ""):
@@ -437,7 +476,7 @@ def list_url(tid, pg):
 def search_rows(kw, pg=1):
     url = SITE + "/page/%d/?s=%s" % (max(1, int(pg)), urllib.parse.quote(kw)) if int(pg or 1) > 1 \
         else SITE + "/?s=" + urllib.parse.quote(kw)
-    return rows_from_list(text(url))
+    return rows_from_list(cached_page(url))
 
 
 DOO_RE = re.compile(r"data-post='(\d+)'[^>]*data-nume='(\d+)'", re.S)
@@ -537,6 +576,98 @@ def pack(items, with_class=True, page=1, pagecount=999, total=None):
     return body
 
 
+HLS_UA = UA
+
+
+def _abs(base, uri):
+    return urllib.parse.urljoin(base, uri)
+
+
+def rewrite_playlist(base, body):
+    """point every URI back at our /hls so we can fix content-type and referer"""
+    out = []
+    for line in body.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if s.startswith("#"):
+            if 'URI="' in s:
+                def repl(m):
+                    u = _abs(base, m.group(1))
+                    return 'URI="/hls?u=%s"' % urllib.parse.quote(u, safe="")
+                s = re.sub(r'URI="([^"]+)"', repl, s)
+            out.append(s)
+            continue
+        u = _abs(base, s)
+        out.append("/hls?u=%s" % urllib.parse.quote(u, safe=""))
+    return "\n".join(out) + "\n"
+
+
+def fetch_stream(url, rng=None):
+    headers = {"User-Agent": HLS_UA}
+    if rng:
+        headers["Range"] = rng
+    req = urllib.request.Request(url, headers=headers)
+    return urllib.request.urlopen(req, timeout=60)
+
+
+def hls_route(handler, u_param):
+    """serve playlist (rewritten) or segment (content-type fixed, Range aware)"""
+    if not u_param:
+        return handler._send({"code": 0, "msg": "u required"}, 400)
+    try:
+        if re.search(r"\.(m3u8|m3u)(\?|$)", u_param, re.I) or "/hls/" in u_param and not re.search(r"/\d+/\d+$", u_param):
+            pass
+        resp = fetch_stream(u_param, handler.headers.get("Range"))
+        ctype = (resp.headers.get("Content-Type") or "").lower()
+        data = resp.read(600000)
+        is_playlist = ctype.startswith("application/vnd.apple.mpegurl") or \
+            ctype.startswith("application/x-mpegurl") or data[:7] == b"#EXTM3U"
+        if is_playlist:
+            text_body = data.decode("utf-8", "ignore")
+            # collect the rest if playlist continues
+            more = resp.read()
+            if more:
+                text_body += more.decode("utf-8", "ignore")
+            body = rewrite_playlist(u_param, text_body).encode("utf-8")
+            handler.send_response(200)
+            handler.send_header("Content-Type", "application/vnd.apple.mpegurl")
+            handler.send_header("Content-Length", str(len(body)))
+            handler.send_header("Access-Control-Allow-Origin", "*")
+            handler.end_headers()
+            handler.wfile.write(body)
+            return
+        # binary segment: pass through with a correct content-type
+        seg_ctype = "video/mp2t" if data[:1] == b"\x47" else (ctype or "application/octet-stream")
+        handler.send_response(resp.status if resp.status in (200, 206) else 200)
+        handler.send_header("Content-Type", seg_ctype)
+        cr = resp.headers.get("Content-Range")
+        if cr:
+            handler.send_header("Content-Range", cr)
+        cl = resp.headers.get("Content-Length")
+        if cl:
+            handler.send_header("Content-Length", cl)
+        handler.send_header("Accept-Ranges", "bytes")
+        handler.send_header("Access-Control-Allow-Origin", "*")
+        handler.end_headers()
+        handler.wfile.write(data)
+        try:
+            while True:
+                chunk = resp.read(262144)
+                if not chunk:
+                    break
+                handler.wfile.write(chunk)
+                handler.wfile.flush()
+        except Exception:
+            pass
+    except Exception as e:
+        log("hls %s failed: %s" % (u_param[:90], e))
+        try:
+            handler._send({"code": 0, "msg": str(e)[:100]}, 502)
+        except Exception:
+            pass
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "krx18/1.0"
     protocol_version = "HTTP/1.1"
@@ -569,6 +700,8 @@ class Handler(BaseHTTPRequestHandler):
         if u.path in ("/", "/status"):
             return self._send({"ok": True, "site": "krx18-gateway", "ver": VER,
                                "cats": [c[0] for c in CATS]})
+        if u.path == "/hls":
+            return hls_route(self, (q.get("u") or [""])[0])
         if u.path != "/api.php/provide/vod/":
             return self._send({"code": 0, "msg": "not found", "list": []}, 404)
         ac = (q.get("ac") or [""])[0]
@@ -582,12 +715,23 @@ class Handler(BaseHTTPRequestHandler):
             data = detail(ids)
             if not data:
                 return self._send(pack([], with_class=False))
-            return self._send(pack([data], with_class=False))
+            host = self.headers.get("Host") or "127.0.0.1:8086"
+            item = dict(data)
+            pl = []
+            for seg in (item.get("vod_play_url") or "").split("#"):
+                if "$" not in seg:
+                    continue
+                name, url = seg.split("$", 1)
+                prox = "http://%s/hls?u=%s" % (host, urllib.parse.quote(url, safe=""))
+                pl.append("%s$%s" % (name, prox))
+            item["vod_play_url"] = "#".join(pl)
+            item["vod_play_from"] = "KRX18(代理)"
+            return self._send(pack([item], with_class=False))
         if wd:
             rows = search_rows(wd, pg)
             prefetch(rows, 6)
             return self._send(pack(rows))
-        rows = rows_from_list(text(list_url(tid, pg)))
+        rows = rows_from_list(cached_page(list_url(tid, pg)))
         prefetch(rows, 8)
         return self._send(pack(rows))
 
@@ -640,6 +784,7 @@ def main():
     log("krx18 gateway %s starting on 0.0.0.0:%d" % (VER, port))
     threading.Thread(target=BROWSER.start, daemon=True).start()
     threading.Thread(target=queue_worker, daemon=True).start()
+    threading.Thread(target=warmup, daemon=True).start()
     srv = ThreadingHTTPServer(("0.0.0.0", port), Handler)
     srv.daemon_threads = True
     log("http listening")
