@@ -6,7 +6,7 @@
 )
 
 $ErrorActionPreference = 'SilentlyContinue'
-$ports = 8080, 8081, 8082
+$ports = 8080, 8081, 8082, 8083, 8084, 8085
 
 function Show-Ips {
   Write-Host '[1/3] 检查当前本机 IP ...'
