@@ -583,6 +583,11 @@ def _abs(base, uri):
     return urllib.parse.urljoin(base, uri)
 
 
+def _proxy_path(u):
+    ext = ".m3u8" if re.search(r"\.m3u8(\?|$)", u, re.I) else ".ts"
+    return "/hls/v%s?u=%s" % (ext, urllib.parse.quote(u, safe=""))
+
+
 def rewrite_playlist(base, body):
     """point every URI back at our /hls so we can fix content-type and referer"""
     out = []
@@ -593,13 +598,11 @@ def rewrite_playlist(base, body):
         if s.startswith("#"):
             if 'URI="' in s:
                 def repl(m):
-                    u = _abs(base, m.group(1))
-                    return 'URI="/hls?u=%s"' % urllib.parse.quote(u, safe="")
+                    return 'URI="%s"' % _proxy_path(_abs(base, m.group(1)))
                 s = re.sub(r'URI="([^"]+)"', repl, s)
             out.append(s)
             continue
-        u = _abs(base, s)
-        out.append("/hls?u=%s" % urllib.parse.quote(u, safe=""))
+        out.append(_proxy_path(_abs(base, s)))
     return "\n".join(out) + "\n"
 
 
@@ -616,19 +619,25 @@ def hls_route(handler, u_param):
     if not u_param:
         return handler._send({"code": 0, "msg": "u required"}, 400)
     try:
-        if re.search(r"\.(m3u8|m3u)(\?|$)", u_param, re.I) or "/hls/" in u_param and not re.search(r"/\d+/\d+$", u_param):
-            pass
         resp = fetch_stream(u_param, handler.headers.get("Range"))
         ctype = (resp.headers.get("Content-Type") or "").lower()
-        data = resp.read(600000)
+        cl_raw = resp.headers.get("Content-Length")
+        try:
+            total = int(cl_raw) if cl_raw else 0
+        except Exception:
+            total = 0
+        head = resp.read(65536)
         is_playlist = ctype.startswith("application/vnd.apple.mpegurl") or \
-            ctype.startswith("application/x-mpegurl") or data[:7] == b"#EXTM3U"
+            ctype.startswith("application/x-mpegurl") or head[:7] == b"#EXTM3U"
         if is_playlist:
-            text_body = data.decode("utf-8", "ignore")
-            # collect the rest if playlist continues
-            more = resp.read()
-            if more:
-                text_body += more.decode("utf-8", "ignore")
+            text_body = head.decode("utf-8", "ignore") + resp.read().decode("utf-8", "ignore")
+            if not text_body.lstrip().startswith("#EXTM3U") or "error time check" in text_body.lower():
+                log("[hls] expired/invalid playlist (%d bytes): %s" % (len(text_body), text_body[:80].replace("\n", " ")))
+                with PLAY_LOCK:
+                    PLAY.clear()
+                save_play()
+                handler._send({"code": 0, "msg": "play url expired, re-open the video"}, 502)
+                return
             body = rewrite_playlist(u_param, text_body).encode("utf-8")
             handler.send_response(200)
             handler.send_header("Content-Type", "application/vnd.apple.mpegurl")
@@ -637,27 +646,31 @@ def hls_route(handler, u_param):
             handler.end_headers()
             handler.wfile.write(body)
             return
-        # binary segment: pass through with a correct content-type
-        seg_ctype = "video/mp2t" if data[:1] == b"\x47" else (ctype or "application/octet-stream")
-        handler.send_response(resp.status if resp.status in (200, 206) else 200)
+        seg_ctype = "video/mp2t" if head[:1] == b"\x47" else (ctype or "application/octet-stream")
+        status = 206 if resp.status == 206 else 200
+        handler.send_response(status)
         handler.send_header("Content-Type", seg_ctype)
         cr = resp.headers.get("Content-Range")
         if cr:
             handler.send_header("Content-Range", cr)
-        cl = resp.headers.get("Content-Length")
-        if cl:
-            handler.send_header("Content-Length", cl)
+        if total:
+            handler.send_header("Content-Length", str(total))
         handler.send_header("Accept-Ranges", "bytes")
         handler.send_header("Access-Control-Allow-Origin", "*")
         handler.end_headers()
-        handler.wfile.write(data)
+        written = 0
         try:
-            while True:
-                chunk = resp.read(262144)
+            chunk = head
+            while chunk:
+                if total and written + len(chunk) > total:
+                    chunk = chunk[:total - written]
                 if not chunk:
                     break
                 handler.wfile.write(chunk)
-                handler.wfile.flush()
+                written += len(chunk)
+                if total and written >= total:
+                    break
+                chunk = resp.read(262144)
         except Exception:
             pass
     except Exception as e:
@@ -700,7 +713,7 @@ class Handler(BaseHTTPRequestHandler):
         if u.path in ("/", "/status"):
             return self._send({"ok": True, "site": "krx18-gateway", "ver": VER,
                                "cats": [c[0] for c in CATS]})
-        if u.path == "/hls":
+        if u.path == "/hls" or u.path.startswith("/hls/"):
             return hls_route(self, (q.get("u") or [""])[0])
         if u.path != "/api.php/provide/vod/":
             return self._send({"code": 0, "msg": "not found", "list": []}, 404)
@@ -722,7 +735,8 @@ class Handler(BaseHTTPRequestHandler):
                 if "$" not in seg:
                     continue
                 name, url = seg.split("$", 1)
-                prox = "http://%s/hls?u=%s" % (host, urllib.parse.quote(url, safe=""))
+                safe = re.sub(r"[^A-Za-z0-9_-]", "", name) or "v"
+                prox = "http://%s/hls/%s.m3u8?u=%s" % (host, safe, urllib.parse.quote(url, safe=""))
                 pl.append("%s$%s" % (name, prox))
             item["vod_play_url"] = "#".join(pl)
             item["vod_play_from"] = "KRX18(代理)"
