@@ -27,6 +27,8 @@ const TARGETS = [
   { key: 'erome-lan', port: 8082, site: 'erome-gateway' },
   { key: 'heroero-lan', port: 8084, site: 'heroero-gateway' },
   { key: 'cinejoy-lan', port: 8083, site: 'cinejoy-gateway' },
+  // py 源不换 api，只把网关前缀塞进 ext（列表仍由 py 自己在盒子里抓）
+  { key: 'fullx-py', port: 8085, site: 'fullx-gateway', field: 'ext' },
 ];
 const CONFIGS = ['tv18.json', 'tv18-standalone.json'];
 
@@ -89,6 +91,8 @@ async function findIp(t) {
 
 function rewrite(t, ip) {
   const api = `http://${ip}:${t.port}/api.php/provide/vod/`;
+  const field = t.field || 'api';
+  const value = field === 'ext' ? `http://${ip}:${t.port}` : api;
   const changed = [];
   for (const file of CONFIGS) {
     const p = path.join(root, file);
@@ -111,12 +115,12 @@ function rewrite(t, ip) {
       console.warn(`[!] ${file} 里没有 ${t.key}，跳过`);
       continue;
     }
-    if (site.api === api) {
-      console.log(`[=] ${t.key} ${file}: 已是 ${api}`);
+    if (site[field] === value) {
+      console.log(`[=] ${t.key} ${file}: 已是 ${value}`);
       continue;
     }
-    console.log(`[~] ${t.key} ${file}: ${site.api}  ->  ${api}`);
-    site.api = api;
+    console.log(`[~] ${t.key} ${file}: ${site[field]}  ->  ${value}`);
+    site[field] = value;
     fs.writeFileSync(p, JSON.stringify(obj, null, 2) + trailing, 'utf8');
     changed.push(file);
   }

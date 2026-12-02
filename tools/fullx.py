@@ -74,9 +74,21 @@ class Spider(_Base):
         self._patched = False
         self._pics = {}
         self._posts = {}
+        self.gw = ""
 
     def init(self, extend=""):
+        # ext 里填本机网关前缀（http://10.x.x.x:8085）：
+        #   播放 → 走网关做 moov 前置（CDN 的 mp4 是 moov 在尾部，盒子会一直转圈）
+        #   封面 → 站点只有 webp，走网关转 jpeg
+        ext = (extend or "").strip()
+        if ext.startswith("http"):
+            self.gw = ext.rstrip("/")
         return None
+
+    def _pub_pic(self, url):
+        if url and self.gw:
+            return "%s/img?u=%s" % (self.gw, urllib.parse.quote(url, safe=""))
+        return url
 
     # ------------------------------------------------------------------ net
     def _doh(self, host):
@@ -155,7 +167,7 @@ class Spider(_Base):
         return {
             "vod_id": str(p.get("id")),
             "vod_name": title,
-            "vod_pic": pics.get(p.get("featured_media")) or "",
+            "vod_pic": self._pub_pic(pics.get(p.get("featured_media")) or ""),
             "vod_year": m.group(1) if m else "",
             "vod_remarks": "FullX",
         }
@@ -249,7 +261,7 @@ class Spider(_Base):
         return {"list": [{
             "vod_id": vid,
             "vod_name": name or vid,
-            "vod_pic": pic,
+            "vod_pic": self._pub_pic(pic),
             "vod_year": year,
             "vod_remarks": "FullX " + VER,
             "vod_content": content,
@@ -258,6 +270,12 @@ class Spider(_Base):
         }]}
 
     def playerContent(self, flag, id, vipFlags=None):
-        return {"parse": 0, "playUrl": "", "url": id,
+        url = id
+        if self.gw and id.startswith("http"):
+            name = re.sub(r"[^A-Za-z0-9_.-]", "_", id.rsplit("/", 1)[-1]) or "video.mp4"
+            if not name.lower().endswith(".mp4"):
+                name += ".mp4"
+            url = "%s/play/%s?u=%s" % (self.gw, name, urllib.parse.quote(id, safe=""))
+        return {"parse": 0, "playUrl": "", "url": url,
                 "header": {"User-Agent": UA, "Referer": SITE + "/"},
                 "jx": 0, "time": 0}
