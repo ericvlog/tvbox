@@ -1,5 +1,6 @@
-' TVBox 五个本机网关：8080 spankbang / 8081 sexkbj / 8082 erome / 8083 cinejoy / 8084 heroero / 8085 fullx
-' 已在跑的会自动跳过（每个 python 发现端口占用会以 100 退出）
+' TVBox local gateways launcher
+' 8080 spankbang / 8081 sexkbj / 8082 erome / 8083 cinejoy / 8084 heroero / 8085 fullx / 8086 krx18
+' Already-running gateways are skipped (each python exits with code 100 when its port is taken).
 Option Explicit
 Dim sh, base, repo, fso
 Set sh = CreateObject("WScript.Shell")
@@ -18,11 +19,13 @@ WScript.Sleep 1500
 sh.Run "cmd /c """ & base & "start-cinejoy.cmd""", 0, False
 WScript.Sleep 1500
 sh.Run "cmd /c """ & base & "start-fullx.cmd""", 0, False
+WScript.Sleep 1500
+sh.Run "cmd /c """ & base & "start-krx.cmd""", 0, False
 
-' 等三个端口都应答（最多 90 秒），然后把这个 IP 同步进配置并 push
+' Wait for every port, then sync this machine IP into the config and push.
 Dim i, ready
 ready = False
-For i = 1 To 30
+For i = 1 To 40
   WScript.Sleep 3000
   If PortsUp() Then
     ready = True
@@ -36,12 +39,11 @@ If ready And fso.FolderExists(repo & "\.git") Then
 End If
 
 Function PortsUp()
-  Dim ports, p, ok
-  ports = Array(8080, 8081, 8082, 8083, 8084, 8085)
+  Dim ports, p, ok, http
+  ports = Array(8080, 8081, 8082, 8083, 8084, 8085, 8086)
   ok = True
   On Error Resume Next
   For Each p In ports
-    Dim http
     Set http = CreateObject("MSXML2.ServerXMLHTTP.6.0")
     http.setTimeouts 2000, 2000, 4000, 4000
     http.open "GET", "http://127.0.0.1:" & p & "/", False

@@ -29,6 +29,7 @@ const TARGETS = [
   { key: 'cinejoy-lan', port: 8083, site: 'cinejoy-gateway' },
   // py 源不换 api，只把网关前缀塞进 ext（列表仍由 py 自己在盒子里抓）
   { key: 'fullx-py', port: 8085, site: 'fullx-gateway', field: 'ext' },
+  { key: 'krx18-lan', port: 8086, site: 'krx18-gateway' },
 ];
 const CONFIGS = ['tv18.json', 'tv18-standalone.json'];
 
