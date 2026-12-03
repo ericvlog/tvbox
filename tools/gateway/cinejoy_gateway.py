@@ -644,14 +644,16 @@ SUBS_TTL = 6 * 3600
 SUBS_ON = [True]          # 是否在详情里给「带字幕」线路
 
 
-def subs_for(kind, tmdb_id):
-    """List subtitle tracks for one title (cached 6h)."""
-    ck = (kind, str(tmdb_id))
+def subs_for(kind, tmdb_id, season=None, episode=None):
+    """List subtitle tracks for one title/episode (cached 6h)."""
+    ck = (kind, str(tmdb_id), str(season or ""), str(episode or ""))
     with SUBS_LOCK:
         got = SUBS.get(ck)
     if got and time.time() - got[0] < SUBS_TTL:
         return got[1]
     url = "https://subs2.wing.st/subtitles?type=%s&tmdb=%s" % (kind, tmdb_id)
+    if kind == "tv" and season and episode:
+        url += "&season=%s&episode=%s" % (season, episode)
     items = []
     try:
         st, body, _h = http_get(url, timeout=20, referer=SITE + "/", origin=SITE,
@@ -662,21 +664,44 @@ def subs_for(kind, tmdb_id):
         print("[sub] list %s/%s failed: %s" % (kind, tmdb_id, e))
     with SUBS_LOCK:
         SUBS[ck] = (time.time(), items)
-    print("[sub] %s/%s -> %d tracks" % (kind, tmdb_id, len(items)))
+    print("[sub] %s/%s s%s e%s -> %d tracks" % (kind, tmdb_id, season or "-", episode or "-", len(items)))
     return items
 
 
 def pick_sub(items, lang="zh"):
+    got = pick_subs(items, lang, limit=1)
+    return got[0] if got else None
+
+
+def pick_subs(items, lang="zh", limit=4, title=""):
+    """所有匹配语种的字幕轨（去重 + 按与片名匹配度排序，最多 limit 条）。"""
     lang = (lang or "zh").lower()
-    exact = [i for i in items if (i.get("language") or "").lower() == lang]
-    if exact:
-        # 中文优先挑名字里没有英文语种的（shegu 的译制轨），否则按顺序
-        return exact[0]
-    if lang.startswith("zh"):
-        zh = [i for i in items if "chinese" in (i.get("display") or "").lower()]
-        if zh:
-            return zh[0]
-    return None
+    pool = [i for i in items if (i.get("language") or "").lower() == lang]
+    if not pool and lang.startswith("zh"):
+        pool = [i for i in items if "chinese" in (i.get("display") or "").lower()]
+    tokens = [t for t in re.split(r"[^a-z0-9]+", (title or "").lower()) if len(t) >= 3][:3]
+
+    def score(it):
+        disp = (it.get("display") or "").lower()
+        s = 0
+        for t in tokens:
+            if t in disp:
+                s += 2
+        if (it.get("source") or "").lower() == "opensubs":
+            s += 1
+        return s
+
+    pool = sorted(pool, key=score, reverse=True)
+    out, seen = [], set()
+    for i in pool:
+        k = ((i.get("display") or ""), (i.get("source") or ""))
+        if k in seen:
+            continue
+        seen.add(k)
+        out.append(i)
+        if len(out) >= limit:
+            break
+    return out
 
 
 def srt_to_vtt(text):
@@ -775,6 +800,14 @@ def detail_tv(tid, host):
                     break
         except Exception as e:
             print("[q] tv cache probe: %s" % e)
+    sub_flag = ""
+    try:
+        if seasons:
+            first = seasons[0]["season_number"]
+            if pick_subs(subs_for("tv", tid, first, 1), "zh", limit=1):
+                sub_flag = "&subs=zh"
+    except Exception as e:
+        print("[sub] tv %s probe: %s" % (tid, e))
     for s in seasons:
         n = s["season_number"]
         cnt = int(s["episode_count"])
@@ -790,8 +823,8 @@ def detail_tv(tid, host):
                 label += " " + names[e][:24]
             slug = key.replace(":", "-")
             qk = urllib.parse.quote(key)
-            parts.append("%s$%s/play/%s.m3u8?k=%s&q=%s" % (label, host, slug, qk, TV_Q[0] or "0"))
-            parts_auto.append("%s$%s/play/%s.m3u8?k=%s" % (label, host, slug, qk))
+            parts.append("%s$%s/play/%s.m3u8?k=%s&q=%s%s" % (label, host, slug, qk, TV_Q[0] or "0", sub_flag))
+            parts_auto.append("%s$%s/play/%s.m3u8?k=%s%s" % (label, host, slug, qk, sub_flag))
     if seasons:
         prefetch("tv:%s:%d:1" % (tid, seasons[0]["season_number"]),
                  "%s/watch/tv/%s/%d/1" % (SITE, tid, seasons[0]["season_number"]))
@@ -1091,12 +1124,29 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, out, "application/vnd.apple.mpegurl")
 
     def inject_subs(self, text, key, lang, host):
-        """给主清单挂一条 HLS 字幕轨（EXT-X-MEDIA + SUBTITLES 属性）。"""
-        sub_uri = "%s/subs.m3u8?k=%s&lang=%s" % (
-            host, urllib.parse.quote(key, safe=""), urllib.parse.quote(lang))
-        name = {"zh": "中文", "en": "English"}.get(lang, lang)
-        media = ('#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="%s",LANGUAGE="%s",'
-                 'DEFAULT=YES,AUTOSELECT=YES,FORCED=NO,URI="%s"') % (name, lang, sub_uri)
+        """挂多条 HLS 字幕轨（播放器的「字幕/Text」里可选不同来源，时间轴不对可换一条）。"""
+        parts = key.split(":")
+        kind = "movie" if key.startswith("movie:") else "tv"
+        tid = parts[1] if len(parts) > 1 else ""
+        season = parts[2] if len(parts) > 2 else None
+        episode = parts[3] if len(parts) > 3 else None
+        title = ""
+        rec = PLAY.get(key) if isinstance(PLAY, dict) else None
+        if isinstance(rec, dict):
+            title = rec.get("title") or ""
+        tracks = pick_subs(subs_for(kind, tid, season, episode), lang, limit=4, title=title)
+        if not tracks:
+            return text
+        base = {"zh": "中文", "en": "English"}.get(lang, lang)
+        media_lines = []
+        for idx, item in enumerate(tracks, 1):
+            name = base if len(tracks) == 1 else "%s%d" % (base, idx)
+            sub_uri = "%s/subs.m3u8?k=%s&lang=%s&i=%d" % (
+                host, urllib.parse.quote(key, safe=""), urllib.parse.quote(lang), idx - 1)
+            default = "YES" if idx == 1 else "NO"
+            media_lines.append(
+                ('#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="%s",LANGUAGE="%s",'
+                 'DEFAULT=%s,AUTOSELECT=YES,FORCED=NO,URI="%s"') % (name, lang, default, sub_uri))
         lines, inserted = [], False
         for ln in text.splitlines():
             s = ln.strip()
@@ -1105,22 +1155,31 @@ class Handler(BaseHTTPRequestHandler):
                 s = ln
             lines.append(ln)
             if not inserted and s.startswith("#EXTM3U"):
-                lines.append(media)
+                lines.extend(media_lines)
                 inserted = True
+        print("[sub] %s -> %d subtitle track(s)" % (key, len(tracks)))
         return "\n".join(lines) + "\n"
 
     def sub(self, q):
         key = urllib.parse.unquote((q.get("k", [""])[0]) or "")
         lang = (q.get("lang", ["zh"])[0] or "zh").lower()
+        try:
+            idx = int((q.get("i", ["0"])[0]) or 0)
+        except Exception:
+            idx = 0
+        parts = key.split(":")
         if key.startswith("movie:"):
-            kind, tid = "movie", key.split(":")[1]
+            kind, tid, season, episode = "movie", parts[1], None, None
         elif key.startswith("tv:"):
-            kind, tid = "tv", key.split(":")[1]
+            kind, tid = "tv", parts[1]
+            season = parts[2] if len(parts) > 2 else None
+            episode = parts[3] if len(parts) > 3 else None
         else:
             return self._send(400, "bad k", "text/plain; charset=utf-8")
-        item = pick_sub(subs_for(kind, tid), lang)
-        if not item:
+        tracks = pick_subs(subs_for(kind, tid, season, episode), lang, limit=4)
+        if not tracks:
             return self._send(404, "no subtitle", "text/plain; charset=utf-8")
+        item = tracks[min(idx, len(tracks) - 1)]
         try:
             st, body, _h = http_get(item["url"], timeout=30, referer=SITE + "/",
                                 origin=SITE, want_status=True)
@@ -1129,15 +1188,18 @@ class Handler(BaseHTTPRequestHandler):
             vtt = srt_to_vtt(body.decode("utf-8-sig", "ignore"))
         except Exception as e:
             return self._send(502, "sub error %s" % e, "text/plain; charset=utf-8")
-        print("[sub] %s %s %.0f B (%s)" % (key, lang, len(vtt), item.get("display", "")[:40]))
+        if len(vtt.strip().splitlines()) < 3:
+            return self._send(502, "sub empty", "text/plain; charset=utf-8")
+        print("[sub] %s %s#%d %.0f B (%s)" % (key, lang, idx, len(vtt), (item.get("display") or "")[:40]))
         self._send(200, vtt, "text/vtt; charset=utf-8")
 
     def subs_playlist(self, q):
         key = urllib.parse.unquote((q.get("k", [""])[0]) or "")
         lang = (q.get("lang", ["zh"])[0] or "zh").lower()
-        url = "%s/sub?k=%s&lang=%s" % (self.host(),
-                                       urllib.parse.quote(key, safe=""),
-                                       urllib.parse.quote(lang))
+        idx = (q.get("i", ["0"])[0] or "0")
+        url = "%s/sub?k=%s&lang=%s&i=%s" % (self.host(),
+                                            urllib.parse.quote(key, safe=""),
+                                            urllib.parse.quote(lang), idx)
         body = ("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:7200\n"
                 "#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n"
                 "#EXTINF:7200.0,\n%s\n#EXT-X-ENDLIST\n") % url
