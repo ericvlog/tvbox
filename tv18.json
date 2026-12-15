@@ -8,7 +8,7 @@
       "key": "spankbang-lan",
       "name": "SpankBang[网关]",
       "type": 1,
-      "api": "http://10.186.126.223:8080/api.php/provide/vod/",
+      "api": "http://10.187.72.223:8080/api.php/provide/vod/",
       "searchable": 1,
       "quickSearch": 1
     },
@@ -16,7 +16,7 @@
       "key": "sexkbj-lan",
       "name": "SexKBJ[网关]",
       "type": 1,
-      "api": "http://10.186.126.223:8081/api.php/provide/vod/",
+      "api": "http://10.187.72.223:8081/api.php/provide/vod/",
       "searchable": 1,
       "quickSearch": 1
     },
@@ -24,7 +24,7 @@
       "key": "erome-lan",
       "name": "EroMe[网关]",
       "type": 1,
-      "api": "http://10.186.126.223:8082/api.php/provide/vod/",
+      "api": "http://10.187.72.223:8082/api.php/provide/vod/",
       "searchable": 1,
       "quickSearch": 1
     },
@@ -51,13 +51,13 @@
       "api": "https://raw.githubusercontent.com/ericvlog/tvbox/main/tools/fullx.py",
       "searchable": 1,
       "quickSearch": 1,
-      "ext": "http://10.186.126.223:8085"
+      "ext": "http://10.187.72.223:8085"
     },
     {
       "key": "krx18-lan",
       "name": "KRX18[网关]",
       "type": 1,
-      "api": "http://10.186.126.223:8086/api.php/provide/vod/",
+      "api": "http://10.187.72.223:8086/api.php/provide/vod/",
       "searchable": 1,
       "quickSearch": 1
     },
@@ -65,7 +65,7 @@
       "key": "cinejoy-lan",
       "name": "Cinejoy[网关]",
       "type": 1,
-      "api": "http://10.186.126.223:8083/api.php/provide/vod/",
+      "api": "http://10.187.72.223:8083/api.php/provide/vod/",
       "searchable": 1,
       "quickSearch": 1
     },
