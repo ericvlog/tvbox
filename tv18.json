@@ -5,6 +5,29 @@
   "warningText": "禁止任何商业用途，仅限个人学习爬虫原理使用。",
   "sites": [
     {
+      "key": "Xhamster/嗷",
+      "name": "🔍Xhamster[py]",
+      "type": 3,
+      "api": "https://raw.githubusercontent.com/ericvlog/tvbox/main/resources/tv/py/Xhamster.py",
+      "searchable": 1,
+      "quickSearch": 1,
+      "filterable": 0,
+      "changeable": 0
+    },
+    {
+      "key": "csp_XYQHiker_xHamster",
+      "name": "🔍🔞xHamster[py][免翻]",
+      "type": 3,
+      "api": "https://raw.githubusercontent.com/ericvlog/tvbox/main/resources/tv/py/Xhamster.py",
+      "searchable": 1,
+      "quickSearch": 1,
+      "filterable": 0,
+      "style": {
+        "type": "rect",
+        "ratio": 1.6
+      }
+    },
+    {
       "key": "91porn/py",
       "name": "91porn[py][免翻]",
       "type": 3,
@@ -803,16 +826,6 @@
         "type": "rect",
         "ratio": 1.6
       }
-    },
-    {
-      "key": "Xhamster/嗷",
-      "name": "🔍Xhamster[py]",
-      "type": 3,
-      "api": "https://raw.githubusercontent.com/ericvlog/tvbox/main/resources/tv/py/Xhamster.py",
-      "searchable": 1,
-      "quickSearch": 1,
-      "filterable": 0,
-      "changeable": 0
     },
     {
       "key": "Xvideos/嗷",
@@ -2583,19 +2596,6 @@
       "quickSearch": 0,
       "filterable": 0,
       "ext": "https://raw.githubusercontent.com/ericvlog/tvbox/main/resources/tv/XYQHiker/xnxx.json",
-      "style": {
-        "type": "rect",
-        "ratio": 1.6
-      }
-    },
-    {
-      "key": "csp_XYQHiker_xHamster",
-      "name": "🔍🔞xHamster[py][免翻]",
-      "type": 3,
-      "api": "https://raw.githubusercontent.com/ericvlog/tvbox/main/resources/tv/py/Xhamster.py",
-      "searchable": 1,
-      "quickSearch": 1,
-      "filterable": 0,
       "style": {
         "type": "rect",
         "ratio": 1.6
