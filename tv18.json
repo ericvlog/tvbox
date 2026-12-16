@@ -6,9 +6,10 @@
   "sites": [
     {
       "key": "Xhamster/嗷",
-      "name": "🔍Xhamster[py]",
+      "name": "🔍xHamster[网关]",
       "type": 3,
       "api": "https://raw.githubusercontent.com/ericvlog/tvbox/main/resources/tv/py/Xhamster.py",
+      "ext": "http://10.187.72.223:8087",
       "searchable": 1,
       "quickSearch": 1,
       "filterable": 0,
@@ -16,9 +17,10 @@
     },
     {
       "key": "csp_XYQHiker_xHamster",
-      "name": "🔍🔞xHamster[py][免翻]",
+      "name": "🔍🔞xHamster[网关][免翻]",
       "type": 3,
       "api": "https://raw.githubusercontent.com/ericvlog/tvbox/main/resources/tv/py/Xhamster.py",
+      "ext": "http://10.187.72.223:8087",
       "searchable": 1,
       "quickSearch": 1,
       "filterable": 0,

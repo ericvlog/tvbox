@@ -33,10 +33,34 @@ class Spider(Spider):
     ]
 
     def init(self, extend=""):
+        # ext 可填本机网关前缀 http://<本机IP>:8087（页面/封面/播放全部经网关转发），
+        # 或 JSON：{"gw":"http://<本机IP>:8087"}；不填则直连站点。
+        ext = (extend or '').strip() if isinstance(extend, str) else ''
+        self.gw = ''
+        if ext.startswith('http'):
+            self.gw = ext.rstrip('/')
+        elif ext.startswith('{'):
+            try:
+                self.gw = str(json.loads(ext).get('gw') or '').rstrip('/')
+            except Exception:
+                self.gw = ''
         self.session = requests.Session()
         self.session.headers.update(self.headers)
-        self.host = self.gethost()
+        self.host = 'https://zh.xhsocial.com' if self.gw else self.gethost()
         self.session.headers['referer'] = f'{self.host}/'
+
+    def _gw_url(self, path, url):
+        return '%s%s?u=%s' % (self.gw, path, quote(str(url), safe=''))
+
+    def _pic(self, url):
+        if url and self.gw:
+            return self._gw_url('/img', url)
+        return url
+
+    def _media(self, url):
+        if url and self.gw:
+            return self._gw_url('/hls', url)
+        return url
 
     def getName(self):
         return 'xHamster'
@@ -102,7 +126,7 @@ class Spider(Spider):
                 vdata.append({
                     'vod_id': "two_click_" + str(i.get('channelURL') or ''),
                     'vod_name': i.get('channelName'),
-                    'vod_pic': i.get('siteLogoURL'),
+                    'vod_pic': self._pic(i.get('siteLogoURL')),
                     'vod_year': f'videos:{i.get("videoCount")}',
                     'vod_tag': 'folder',
                     'vod_remarks': f'subscribers:{((i.get("subscriptionModel") or {}).get("subscribers"))}',
@@ -126,7 +150,7 @@ class Spider(Spider):
                 vdata.append({
                     'vod_id': "two_click_" + str(i.get('pageURL') or ''),
                     'vod_name': i.get('name'),
-                    'vod_pic': i.get('imageThumbUrl'),
+                    'vod_pic': self._pic(i.get('imageThumbUrl')),
                     'vod_remarks': i.get('translatedCountryName'),
                     'vod_tag': 'folder',
                     'style': {'ratio': 1.33, 'type': 'rect'}
@@ -142,7 +166,7 @@ class Spider(Spider):
                         vdata.append({
                             'vod_id': "two_click_" + str(j.get('url') or ''),
                             'vod_name': j.get('name'),
-                            'vod_pic': j.get('thumb'),
+                            'vod_pic': self._pic(j.get('thumb')),
                             'vod_tag': 'folder',
                             'style': {'ratio': 1.33, 'type': 'rect'}
                         })
@@ -154,13 +178,17 @@ class Spider(Spider):
         if not page_url.startswith('http'):
             page_url = self.host + page_url
         data = self.getpq(page_url)
-        link = data('link[rel="preload"][as="fetch"][crossorigin="true"]').attr('href')
+        link = data('link[rel="preload"][as="fetch"]').attr('href')
         if not link:
-            m = re.search(r'<link[^>]+rel=["\']preload["\'][^>]+href=["\']([^"\']+\.m3u8[^"\']*)["\']', self._last_text or '')
-            if m:
-                link = m.group(1)
+            for m in re.finditer(r'<link[^>]+>', self._last_text or ''):
+                tag = m.group(0)
+                if 'preload' in tag and '.m3u8' in tag:
+                    mm = re.search(r'href=["\']([^"\']+\.m3u8[^"\']*)["\']', tag)
+                    if mm:
+                        link = mm.group(1)
+                        break
         if link:
-            ggggx = f"爱优腾$666_{link}"
+            ggggx = f"爱优腾$666_{self._media(link)}"
         else:
             ggggx = f"嗅探${page_url}"
         vn = data('meta[property="og:title"]').attr('content')
@@ -173,7 +201,7 @@ class Spider(Spider):
         vod = {
             'vod_id': page_url,
             'vod_name': vn,
-            'vod_pic': data('meta[property="og:image"]').attr('content') or '',
+            'vod_pic': self._pic(data('meta[property="og:image"]').attr('content') or ''),
             'vod_director': pdtitle,
             'vod_remarks': data('.rb-new__info').text(),
             'vod_play_from': '播放',
@@ -203,6 +231,8 @@ class Spider(Spider):
             'origin': self.host,
             'referer': f'{self.host}/',
         }
+        if '$' in id and id.startswith('爱优腾$'):
+            id = id.split('$', 1)[1]
         if id.startswith("666_"):
             p, url = 0, id[4:]
         return {'parse': p, 'url': url, 'header': headers}
@@ -223,7 +253,10 @@ class Spider(Spider):
 
     def getpq(self, path='', timeout=(5, 25)):
         h = '' if str(path).startswith('http') else self.host
-        response = self.session.get(f'{h}{path}', timeout=timeout, verify=False, allow_redirects=True)
+        url = f'{h}{path}'
+        if self.gw:
+            url = self._gw_url('/page', url)
+        response = self.session.get(url, timeout=timeout, verify=False, allow_redirects=True)
         if not response.encoding or response.encoding.lower() in ('iso-8859-1', 'ascii'):
             response.encoding = response.apparent_encoding or 'utf-8'
         self._last_text = response.text
@@ -235,7 +268,7 @@ class Spider(Spider):
             vlist.append({
                 'vod_id': i('.role-pop').attr('href'),
                 'vod_name': i('.video-thumb-info a').text(),
-                'vod_pic': i('.role-pop img').attr('src'),
+                'vod_pic': self._pic(i('.role-pop img').attr('src')),
                 'vod_year': (i('.video-thumb-info .video-thumb-views').text() or '').split(' ')[0],
                 'vod_remarks': i('.role-pop div[data-role="video-duration"]').text(),
                 'style': {'ratio': 1.33, 'type': 'rect'}

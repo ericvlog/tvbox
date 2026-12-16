@@ -15,9 +15,37 @@ goto auto
 :auto
 cls
 echo ==========================================================
-echo   TVBox local gateways  :8080 spankbang  :8081 sexkbj  :8082 erome
+echo   TVBox local gateways
+echo   :8080 spankbang   :8081 sexkbj    :8082 erome
+echo   :8083 cinejoy     :8084 heroero   :8085 fullx    :8086 krx18
+echo   :8087 xhamster
 echo ==========================================================
 echo.
+powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "%BASE%\launcher.ps1"
+set RC=%ERRORLEVEL%
+if "%RC%"=="10" (
+  echo       [keep] gateways keep running - nothing changed.
+  ping -n 4 127.0.0.1 >nul
+  exit /b 0
+)
+if "%RC%"=="11" (
+  echo       [stop] closing every gateway process ...
+  %PS% -Stop
+  ping -n 4 127.0.0.1 >nul
+  exit /b 0
+)
+if "%RC%"=="20" (
+  echo       [cancel] nothing changed.
+  ping -n 4 127.0.0.1 >nul
+  exit /b 0
+)
+if "%RC%"=="12" (
+  echo       [restart] closing every gateway process first ...
+  %PS% -Stop
+  ping -n 4 127.0.0.1 >nul
+)
+echo.
+echo       currently listening:
 %PS% -Ips
 echo.
 echo [2/3] starting gateways (already-running ones are skipped) ...
@@ -65,6 +93,7 @@ echo   [3] restart all
 echo   [4] re-sync local IP and push
 echo   [5] status only
 echo   [6] open log folder
+echo   [7] close the gateway Chrome instances (your own Chrome stays)
 echo   [0] exit
 echo.
 set /p CH=select: 
@@ -74,19 +103,20 @@ if "%CH%"=="3" goto restart
 if "%CH%"=="4" goto ip
 if "%CH%"=="5" goto status
 if "%CH%"=="6" goto logs
+if "%CH%"=="7" goto cleanchrome
 if "%CH%"=="0" exit /b 0
 goto menu
 
 :start
 echo starting all gateways in background ...
 wscript "%BASE%\start-all-hidden.vbs"
-timeout /t 12 >nul
+ping -n 13 127.0.0.1 >nul
 goto status
 
 :restart
 %PS% -Stop
 wscript "%BASE%\start-all-hidden.vbs"
-timeout /t 12 >nul
+ping -n 13 127.0.0.1 >nul
 goto status
 
 :stop
@@ -118,4 +148,10 @@ goto menu
 
 :logs
 start "" "%BASE%"
+goto menu
+
+:cleanchrome
+powershell -NoProfile -ExecutionPolicy Bypass -File "%BASE%\clean-chrome.ps1"
+echo.
+pause
 goto menu

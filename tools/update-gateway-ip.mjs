@@ -30,6 +30,7 @@ const TARGETS = [
   // py 源不换 api，只把网关前缀塞进 ext（列表仍由 py 自己在盒子里抓）
   { key: 'fullx-py', port: 8085, site: 'fullx-gateway', field: 'ext' },
   { key: 'krx18-lan', port: 8086, site: 'krx18-gateway' },
+  { key: 'xhamster-py', keys: ['Xhamster/嗷', 'csp_XYQHiker_xHamster'], port: 8087, site: 'xhamster-gateway', field: 'ext' },
 ];
 const CONFIGS = ['tv18.json', 'tv18-standalone.json'];
 
@@ -111,19 +112,26 @@ function rewrite(t, ip) {
       throw new Error(`${file} 不是 2 空格缩进的规范 JSON，拒绝重写（会放大 diff）`);
     }
     const trailing = text.endsWith('\n') ? '\n' : '';
-    const site = (obj.sites || []).find((s) => s && s.key === t.key);
-    if (!site) {
-      console.warn(`[!] ${file} 里没有 ${t.key}，跳过`);
+    const keys = t.keys || [t.key];
+    const sites = (obj.sites || []).filter((s) => s && keys.includes(s.key));
+    if (!sites.length) {
+      console.warn(`[!] ${file}: none of ${keys.join(', ')}`);
       continue;
     }
-    if (site[field] === value) {
-      console.log(`[=] ${t.key} ${file}: 已是 ${value}`);
-      continue;
+    let touched = false;
+    for (const site of sites) {
+      if (site[field] === value) {
+        console.log(`[=] ${site.key} ${file}: already ${value}`);
+        continue;
+      }
+      console.log(`[~] ${site.key} ${file}: ${site[field]} -> ${value}`);
+      site[field] = value;
+      touched = true;
     }
-    console.log(`[~] ${t.key} ${file}: ${site[field]}  ->  ${value}`);
-    site[field] = value;
-    fs.writeFileSync(p, JSON.stringify(obj, null, 2) + trailing, 'utf8');
-    changed.push(file);
+    if (touched) {
+      fs.writeFileSync(p, JSON.stringify(obj, null, 2) + trailing, 'utf8');
+      changed.push(file);
+    }
   }
   return { api, changed };
 }

@@ -6,7 +6,7 @@
 )
 
 $ErrorActionPreference = 'SilentlyContinue'
-$ports = 8080, 8081, 8082, 8083, 8084, 8085, 8086
+$ports = 8080, 8081, 8082, 8083, 8084, 8085, 8086, 8087
 
 function Show-Ips {
   Write-Host '[1/3] 检查当前本机 IP ...'
@@ -56,7 +56,7 @@ function Show-Status {
 function Stop-All {
   Write-Host '正在停止（连 cmd 外壳一起杀，否则会被 :loop 重生）...'
   Get-CimInstance Win32_Process -Filter "Name='cmd.exe'" | Where-Object {
-    $_.CommandLine -match 'start-erome|start-sexkbj|tbox-gateway\\start\.cmd'
+    $_.CommandLine -match 'start-erome|start-sexkbj|start-xhamster|tbox-gateway\\start\.cmd'
   } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
   Get-CimInstance Win32_Process -Filter "Name='python.exe'" | Where-Object {
     $_.CommandLine -match '_gateway\.py'
