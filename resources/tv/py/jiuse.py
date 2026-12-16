@@ -13,7 +13,7 @@ class Spider(Spider):
         'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1'
     }
     
-    site_url = 'https://jiuse.io'
+    site_url = 'https://jiuse.icu'
 
     def getName(self):
         return "九色"
@@ -47,13 +47,10 @@ class Spider(Spider):
             soup = BeautifulSoup(rsp.text, 'html.parser')
             
             videos = []
-            container = soup.select_one('#rd5')
-            if container:
-                articles = container.select('article')
-                for article in articles:
-                    vod = self._parse_article(article)
-                    if vod:
-                        videos.append(vod)
+            for article in soup.select("div.video-elem"):
+                vod = self._parse_article(article)
+                if vod:
+                    videos.append(vod)
             result['list'] = videos
         except Exception as e:
             result['list'] = []
@@ -74,13 +71,10 @@ class Spider(Spider):
             soup = BeautifulSoup(rsp.text, 'html.parser')
             
             videos = []
-            container = soup.select_one('#rd5')
-            if container:
-                articles = container.select('article')
-                for article in articles:
-                    vod = self._parse_article(article)
-                    if vod:
-                        videos.append(vod)
+            for article in soup.select("div.video-elem"):
+                vod = self._parse_article(article)
+                if vod:
+                    videos.append(vod)
                         
             result['list'] = videos
             result['page'] = int(pg)
@@ -161,13 +155,10 @@ class Spider(Spider):
             soup = BeautifulSoup(rsp.text, 'html.parser')
             
             videos = []
-            container = soup.select_one('#rd5')
-            if container:
-                articles = container.select('article')
-                for article in articles:
-                    vod = self._parse_article(article)
-                    if vod:
-                        videos.append(vod)
+            for article in soup.select("div.video-elem"):
+                vod = self._parse_article(article)
+                if vod:
+                    videos.append(vod)
             result['list'] = videos
         except Exception as e:
             result['list'] = []
@@ -226,34 +217,42 @@ class Spider(Spider):
     def localProxy(self, param):
         pass
 
-    def _parse_article(self, article):
+    def _parse_article(self, el):
         try:
-            title_node = article.select_one('h4 a')
+            title_node = el.select_one('a.title') or el.select_one('a.display[href*="/video/view"]')
             if not title_node:
                 return None
             title = title_node.get_text(strip=True)
-            
-            a_node = article.select_one('a')
-            if not a_node or not a_node.get('href'):
+            link_node = el.select_one('a.display[href*="/video/view"]') or el.select_one('a.title[href*="/video/view"]') or el.select_one('a[href*="/video/view"]')
+            if not link_node or not link_node.get('href'):
                 return None
-            href = a_node['href']
-            
-            if '/viewhd/' in href:
-                href = href.replace('/viewhd/', '/view/')
-                
-            link = f"{self.site_url}{href}" if not href.startswith('http') else href
-            
-            img_node = article.select_one('img')
-            pic = img_node.get('src', '') if img_node else ''
-            
-            duration_node = article.select_one('.duration')
-            time_node = article.select_one('time')
-            
+            href = link_node['href'].strip()
+            if '/video/view' not in href:
+                return None
+            href = href.replace('/video/viewhd/', '/video/view/')
+            link = href if href.startswith('http') else f"{self.site_url}{href}"
+            pic = ''
+            img_node = el.select_one('div.img')
+            if img_node and img_node.get('style'):
+                mm = re.search(r"url\(\s*['\"]?(.*?)['\"]?\s*\)", img_node['style'])
+                if mm:
+                    pic = mm.group(1)
+            if not pic:
+                im = el.select_one('img')
+                if im:
+                    pic = im.get('data-src') or im.get('src') or ''
+            if pic.startswith('//'):
+                pic = 'https:' + pic
+            duration_node = el.select_one('small.layer')
             duration = duration_node.get_text(strip=True) if duration_node else ''
-            pub_time = time_node.get_text(strip=True) if time_node else ''
-            
+            pub_time = ''
+            for d in el.select('div.text-muted'):
+                dt = d.get_text(' ', strip=True)
+                mm = re.search(r'\d{4}-\d{2}-\d{2}', dt)
+                if mm:
+                    pub_time = mm.group(0)
+                    break
             remarks = f"⏱️{duration} 📆{pub_time}".strip()
-            
             return {
                 'vod_id': link,
                 'vod_name': title,
