@@ -2590,13 +2590,12 @@
     },
     {
       "key": "csp_XYQHiker_xHamster",
-      "name": "🔍🔞xHamster[XYQHiker][免翻]",
+      "name": "🔍🔞xHamster[py][免翻]",
       "type": 3,
-      "api": "csp_XYQHiker",
+      "api": "https://raw.githubusercontent.com/ericvlog/tvbox/main/resources/tv/py/Xhamster.py",
       "searchable": 1,
       "quickSearch": 1,
       "filterable": 0,
-      "ext": "https://raw.githubusercontent.com/ericvlog/tvbox/main/resources/tv/XYQHiker/xHamster.json",
       "style": {
         "type": "rect",
         "ratio": 1.6

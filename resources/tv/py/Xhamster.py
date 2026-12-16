@@ -1,34 +1,19 @@
 # -*- coding: utf-8 -*-
 # by @嗷呜
 import json
+import re
 import sys
-from base64 import b64decode, b64encode
+from urllib.parse import quote, urlparse
+import requests
+import urllib3
 from pyquery import PyQuery as pq
-from requests import Session
 sys.path.append('..')
 from base.spider import Spider
 
+urllib3.disable_warnings()
+
 
 class Spider(Spider):
-
-    def init(self, extend=""):
-        self.host = self.gethost()
-        self.headers['referer'] = f'{self.host}/'
-        self.session = Session()
-        self.session.headers.update(self.headers)
-        pass
-
-    def getName(self):
-        pass
-
-    def isVideoFormat(self, url):
-        pass
-
-    def manualVideoCheck(self):
-        pass
-
-    def destroy(self):
-        pass
 
     headers = {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36',
@@ -37,6 +22,34 @@ class Spider(Spider):
         'sec-ch-ua-full-version-list': '"Not(A:Brand";v="99.0.0.0", "Google Chrome";v="133.0.6943.98", "Chromium";v="133.0.6943.98"',
         'accept-language': 'zh-CN,zh;q=0.9,en;q=0.8',
     }
+
+    # 2026-12 实测：xhamster.com / *.xhamster*.desi 在本机 DNS 被污染成 175.139.142.25 直连超时；
+    # zh.xhsocial.com 与 zh.xhchannel.com（会 302 到 zh.xhsocial.com）是同一套站点的国内可解析域名。
+    HOSTS = [
+        'https://zh.xhsocial.com',
+        'https://zh.xhchannel.com',
+        'https://zh.xhamster.com',
+        'https://xhamster.com',
+    ]
+
+    def init(self, extend=""):
+        self.session = requests.Session()
+        self.session.headers.update(self.headers)
+        self.host = self.gethost()
+        self.session.headers['referer'] = f'{self.host}/'
+
+    def getName(self):
+        return 'xHamster'
+
+    def isVideoFormat(self, url):
+        u = (url or '').lower()
+        return '.m3u8' in u or '.mp4' in u
+
+    def manualVideoCheck(self):
+        return False
+
+    def destroy(self):
+        pass
 
     def homeContent(self, filter):
         result = {}
@@ -56,7 +69,8 @@ class Spider(Spider):
                 'type_name': k,
                 'type_id': cateManual[k]
             })
-            if k !='4K':filters[cateManual[k]]=[{'key':'type','name':'类型','value':[{'n':'4K','v':'/4k'}]}]
+            if k != '4K':
+                filters[cateManual[k]] = [{'key': 'type', 'name': '类型', 'value': [{'n': '4K', 'v': '/4k'}]}]
         result['class'] = classes
         result['filters'] = filters
         return result
@@ -66,6 +80,11 @@ class Spider(Spider):
         return {'list': self.getlist(data(".thumb-list--sidebar .thumb-list__item"))}
 
     def categoryContent(self, tid, pg, filter, extend):
+        extend = extend if isinstance(extend, dict) else {}
+        try:
+            pg = int(pg or 1)
+        except Exception:
+            pg = 1
         vdata = []
         result = {}
         result['page'] = pg
@@ -73,29 +92,29 @@ class Spider(Spider):
         result['limit'] = 90
         result['total'] = 999999
         if tid in ['/4k', '/newest', '/best'] or 'two_click_' in tid:
-            if 'two_click_' in tid: tid = tid.split('click_')[-1]
-            data = self.getpq(f'{tid}{extend.get("type","")}/{pg}')
+            if 'two_click_' in tid:
+                tid = tid.split('click_')[-1]
+            data = self.getpq(f'{tid}{extend.get("type", "")}/{pg}')
             vdata = self.getlist(data(".thumb-list--sidebar .thumb-list__item"))
         elif tid == '/channels':
             data = self.getpq(f'{tid}/{pg}')
-            jsdata = self.getjsdata(data)
-            for i in jsdata['channels']:
+            for i in self._channels(self.getjsdata(data)):
                 vdata.append({
-                    'vod_id': f"two_click_" + i.get('channelURL'),
+                    'vod_id': "two_click_" + str(i.get('channelURL') or ''),
                     'vod_name': i.get('channelName'),
                     'vod_pic': i.get('siteLogoURL'),
                     'vod_year': f'videos:{i.get("videoCount")}',
                     'vod_tag': 'folder',
-                    'vod_remarks': f'subscribers:{i["subscriptionModel"].get("subscribers")}',
+                    'vod_remarks': f'subscribers:{((i.get("subscriptionModel") or {}).get("subscribers"))}',
                     'style': {'ratio': 1.33, 'type': 'rect'}
                 })
         elif tid == '/categories':
             result['pagecount'] = pg
             data = self.getpq(tid)
             self.cdata = self.getjsdata(data)
-            for i in self.cdata['layoutPage']['store']['popular']['assignable']:
+            for i in self._categories(self.cdata):
                 vdata.append({
-                    'vod_id': "one_click_" + i.get('id'),
+                    'vod_id': "one_click_" + str(i.get('id')),
                     'vod_name': i.get('name'),
                     'vod_pic': '',
                     'vod_tag': 'folder',
@@ -103,24 +122,25 @@ class Spider(Spider):
                 })
         elif tid == '/pornstars':
             data = self.getpq(f'{tid}/{pg}')
-            pdata = self.getjsdata(data)
-            for i in pdata['pagesPornstarsComponent']['pornstarListProps']['pornstars']:
+            for i in self._pornstars(self.getjsdata(data)):
                 vdata.append({
-                    'vod_id': f"two_click_" + i.get('pageURL'),
+                    'vod_id': "two_click_" + str(i.get('pageURL') or ''),
                     'vod_name': i.get('name'),
                     'vod_pic': i.get('imageThumbUrl'),
                     'vod_remarks': i.get('translatedCountryName'),
                     'vod_tag': 'folder',
                     'style': {'ratio': 1.33, 'type': 'rect'}
                 })
-        elif 'one_click' in tid:
+        elif 'one_click_' in tid:
             result['pagecount'] = pg
-            tid = tid.split('click_')[-1]
-            for i in self.cdata['layoutPage']['store']['popular']['assignable']:
-                if i.get('id') == tid:
-                    for j in i['items']:
+            key = tid.split('click_', 1)[-1]
+            if not getattr(self, 'cdata', None):
+                self.cdata = self.getjsdata(self.getpq('/categories'))
+            for i in self._categories(self.cdata):
+                if str(i.get('id')) == str(key):
+                    for j in i.get('items') or []:
                         vdata.append({
-                            'vod_id': f"two_click_" + j.get('url'),
+                            'vod_id': "two_click_" + str(j.get('url') or ''),
                             'vod_name': j.get('name'),
                             'vod_pic': j.get('thumb'),
                             'vod_tag': 'folder',
@@ -130,21 +150,30 @@ class Spider(Spider):
         return result
 
     def detailContent(self, ids):
-        data = self.getpq(ids[0])
+        page_url = str(ids[0])
+        if not page_url.startswith('http'):
+            page_url = self.host + page_url
+        data = self.getpq(page_url)
         link = data('link[rel="preload"][as="fetch"][crossorigin="true"]').attr('href')
-        if  link:
+        if not link:
+            m = re.search(r'<link[^>]+rel=["\']preload["\'][^>]+href=["\']([^"\']+\.m3u8[^"\']*)["\']', self._last_text or '')
+            if m:
+                link = m.group(1)
+        if link:
             ggggx = f"爱优腾$666_{link}"
         else:
-            ggggx = f"嗅探${ids[0]}"
+            ggggx = f"嗅探${page_url}"
         vn = data('meta[property="og:title"]').attr('content')
         dtext = data('#video-tags-list-container')
         href = dtext('a').attr('href')
         title = dtext('span[class*="body-bold-"]').eq(0).text()
         pdtitle = ''
-        if href:
+        if href and title:
             pdtitle = '[a=cr:' + json.dumps({'id': 'two_click_' + href, 'name': title}) + '/]' + title + '[/a]'
         vod = {
+            'vod_id': page_url,
             'vod_name': vn,
+            'vod_pic': data('meta[property="og:image"]').attr('content') or '',
             'vod_director': pdtitle,
             'vod_remarks': data('.rb-new__info').text(),
             'vod_play_from': '播放',
@@ -152,49 +181,53 @@ class Spider(Spider):
         }
         return {'list': [vod]}
 
-    def searchContent(self, key, quick, pg="1"):
-        data = self.getpq(f'/search/{key}?page={pg}')
-        return {'list': self.getlist(data(".thumb-list--sidebar .thumb-list__item")), 'page': pg}
+    def searchContent(self, key, quick=False, pg=1, *args, **kwargs):
+        try:
+            pg = int(pg or 1)
+        except Exception:
+            pg = 1
+        data = self.getpq(f'/search/{quote(str(key).strip(), safe="")}?page={pg}')
+        vlist = self.getlist(data(".thumb-list--sidebar .thumb-list__item"))
+        return {
+            'list': vlist,
+            'page': pg,
+            'pagecount': pg + 1 if vlist else pg,
+            'limit': len(vlist),
+            'total': 999999
+        }
 
     def playerContent(self, flag, id, vipFlags):
-        p,url=1,id
+        p, url = 1, id
         headers = {
             'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/109.0.5410.0 Safari/537.36',
             'origin': self.host,
             'referer': f'{self.host}/',
         }
         if id.startswith("666_"):
-            p,url=0,id[4:]
+            p, url = 0, id[4:]
         return {'parse': p, 'url': url, 'header': headers}
 
     def localProxy(self, param):
-        pass
+        return [404, 'text/plain', '']
 
     def gethost(self):
-        try:
-            response = self.fetch('https://xhamster.com', headers=self.headers, allow_redirects=False)
-            return response.headers['Location']
-        except Exception as e:
-            print(f"获取主页失败: {str(e)}")
-            return "https://zn.xhamster.com"
+        for base in self.HOSTS:
+            try:
+                r = requests.get(f'{base}/', headers=self.headers, timeout=(4, 12), verify=False, allow_redirects=True)
+                if r.status_code == 200 and ('thumb-list' in r.text or 'xhcdn' in r.text):
+                    u = urlparse(r.url)
+                    return f'{u.scheme}://{u.netloc}'
+            except Exception:
+                continue
+        return 'https://zh.xhsocial.com'
 
-    def e64(self, text):
-        try:
-            text_bytes = text.encode('utf-8')
-            encoded_bytes = b64encode(text_bytes)
-            return encoded_bytes.decode('utf-8')
-        except Exception as e:
-            print(f"Base64编码错误: {str(e)}")
-            return ""
-
-    def d64(self, encoded_text):
-        try:
-            encoded_bytes = encoded_text.encode('utf-8')
-            decoded_bytes = b64decode(encoded_bytes)
-            return decoded_bytes.decode('utf-8')
-        except Exception as e:
-            print(f"Base64解码错误: {str(e)}")
-            return ""
+    def getpq(self, path='', timeout=(5, 25)):
+        h = '' if str(path).startswith('http') else self.host
+        response = self.session.get(f'{h}{path}', timeout=timeout, verify=False, allow_redirects=True)
+        if not response.encoding or response.encoding.lower() in ('iso-8859-1', 'ascii'):
+            response.encoding = response.apparent_encoding or 'utf-8'
+        self._last_text = response.text
+        return pq(response.text)
 
     def getlist(self, data):
         vlist = []
@@ -203,19 +236,26 @@ class Spider(Spider):
                 'vod_id': i('.role-pop').attr('href'),
                 'vod_name': i('.video-thumb-info a').text(),
                 'vod_pic': i('.role-pop img').attr('src'),
-                'vod_year': i('.video-thumb-info .video-thumb-views').text().split(' ')[0],
+                'vod_year': (i('.video-thumb-info .video-thumb-views').text() or '').split(' ')[0],
                 'vod_remarks': i('.role-pop div[data-role="video-duration"]').text(),
                 'style': {'ratio': 1.33, 'type': 'rect'}
             })
         return vlist
 
-    def getpq(self, path=''):
-        h = '' if path.startswith('http') else self.host
-        response = self.session.get(f'{h}{path}')
-        return pq(response.content)
-
-
     def getjsdata(self, data):
         vhtml = data("script[id='initials-script']").text()
-        jst = json.loads(vhtml.split('initials=')[-1][:-1])
-        return jst
+        return json.loads(vhtml.split('initials=', 1)[-1].rstrip().rstrip(';'))
+
+    def _channels(self, j):
+        lp = j.get('layoutPage') or {}
+        return lp.get('channels') or j.get('channels') or []
+
+    def _categories(self, j):
+        lp = j.get('layoutPage') or {}
+        popular = (lp.get('store') or {}).get('popular') or lp.get('popular') or {}
+        return popular.get('assignable') or []
+
+    def _pornstars(self, j):
+        lp = j.get('layoutPage') or {}
+        props = lp.get('pornstarListProps') or ((j.get('pagesPornstarsComponent') or {}).get('pornstarListProps') or {})
+        return props.get('pornstars') or []
