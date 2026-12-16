@@ -45,6 +45,7 @@ class Spider(Spider):
         }
         # 将基础 Cookie 写入 session，确保后续请求全局生效
         self.session.cookies.update(self.cookies)
+        self.login_cookie = ''
 
         self.class_map = {
             '最新': 'watch',
@@ -65,7 +66,34 @@ class Spider(Spider):
         return self.name
 
     def init(self, extend=""):
-        pass
+        # ext 可填 91porn 登录后的 Cookie 字符串，或 JSON：{"cookie":"language=cn_CN; ..."}
+        ext = (extend or '').strip() if isinstance(extend, str) else ''
+        if not ext:
+            return
+        cookie = ''
+        if ext.startswith('{'):
+            try:
+                j = json.loads(ext)
+                cookie = j.get('cookie') or j.get('cookies') or ''
+            except Exception:
+                cookie = ''
+        else:
+            cookie = ext
+        cookie = (cookie or '').strip()
+        if cookie.lower().startswith('cookie:'):
+            cookie = cookie[7:].strip()
+        if not cookie:
+            return
+        for part in cookie.split(';'):
+            if '=' in part:
+                k, v = part.split('=', 1)
+                k = k.strip()
+                if k:
+                    self.session.cookies.set(k, v.strip())
+        self.login_cookie = cookie
+
+    def _is_login_gated(self, html):
+        return '仅限登录用户' in (html or '')
 
     def isVideoFormat(self, url):
         return any(ext in (url or '').lower() for ext in ['.m3u8', '.mp4', '.ts'])
@@ -229,8 +257,9 @@ class Spider(Spider):
         # 黑名单列表：过滤广告视频及相关域名
         ad_keywords = ['ad-i18n-dsp', 'kwai.net', 'googleads', 'popads', 'doubleclick', 'analytics', 'preview', 'cover']
 
-        # 2. 备用逻辑：直接正则寻找完整的视频播放 CDN 链接
-        all_urls = re.findall(r'https?://[^\s"\'<>]+\.(?:mp4|m3u8)[^\s"\'<>]*', html, re.I)
+        # 2. 备用逻辑：直接正则寻找完整的视频播放 CDN 链接（先去掉注释掉的假 source，避免拿到过期 token 的假地址）
+        search_html = re.sub(r'<!--.*?-->', '', html, flags=re.S)
+        all_urls = re.findall(r'https?://[^\s"\'<>]+\.(?:mp4|m3u8)[^\s"\'<>]*', search_html, re.I)
         for url in all_urls:
             url_clean = url.replace('&amp;', '&').strip()
             if any(ad in url_clean.lower() for ad in ad_keywords):
@@ -290,11 +319,26 @@ class Spider(Spider):
                 except:
                     pass
 
-        if not video_url:
-            video_url = detail_url
+        # 找不到真实播放地址时不要拿详情页 HTML 冒充视频地址（TVBox 会直接播放失败）
+        gated = self._is_login_gated(html)
+        note = ''
+        if not video_url and gated:
+            if self.login_cookie:
+                note = '已携带 Cookie 但站点仍要求登录：Cookie 可能已失效，请重新从浏览器复制后更新本源 ext。'
+            else:
+                note = ('该视频仅限登录用户观看（站点规则：游客可看 10 天前的视频）。'
+                        '登录后把浏览器 Cookie 填到本源 ext 即可播放；'
+                        '游客可先看「本月最热 / 每月最热 / 本月讨论 / 收藏最多」里的旧片。')
+        elif not video_url:
+            note = '未解析到播放地址（页面结构可能已变化）'
 
         data = pq(html)
-        title = data('title').text().strip().split('- 91porn')[0].strip() or '未知标题'
+        h4_elems = data('h4.login_register_header')
+        h4_title = h4_elems.eq(0).text().strip() if len(h4_elems) else ''
+        if h4_title in ('视频信息', '此视频留言'):
+            h4_title = ''
+        title = (h4_title or
+                 data('title').text().strip().split('- 91porn')[0].strip() or '未知标题')
         pic = (data('meta[property="og:image"]').attr('content') or
                data('video#player_one').attr('poster') or
                data('.video-pic img, img.img-responsive').attr('src') or '')
@@ -321,10 +365,10 @@ class Spider(Spider):
             'vod_name': title,
             'vod_pic': pic,
             'vod_play_from': '91Porn',
-            'vod_play_url': f'高清${video_url}',
+            'vod_play_url': f'高清${video_url}' if video_url else '',
             'vod_director': director,
             'vod_remarks': remarks,
-            'vod_content': title
+            'vod_content': title + ('\n' + note if note else '')
         }]}
 
     def searchContent(self, key, quick, pg=1):
