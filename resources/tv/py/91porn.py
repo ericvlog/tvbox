@@ -371,21 +371,50 @@ class Spider(Spider):
             'vod_content': title + ('\n' + note if note else '')
         }]}
 
-    def searchContent(self, key, quick, pg=1):
-        pg = int(pg or 1)
+    def _search_fetch(self, url):
+        """搜索用独立 session：连续快速搜索触发站点限流时，复用同一个 session 会返回空结果页。"""
+        hosts = [self.host] + [h for h in self.hosts if h != self.host]
+        for host in hosts:
+            target = url
+            for old_host in self.hosts:
+                if old_host in target:
+                    target = target.replace(old_host, host)
+                    break
+            s = requests.Session()
+            s.cookies.update(self.cookies)
+            for attempt in range(2):
+                try:
+                    rsp = s.get(target, headers=self.headers, timeout=15, verify=False, allow_redirects=True)
+                    if rsp.status_code == 200 and len(rsp.text.strip()) > 0:
+                        rsp.encoding = rsp.apparent_encoding or 'utf-8'
+                        return rsp
+                except Exception:
+                    if attempt < 1:
+                        time.sleep(1)
+        return None
+
+    def searchContent(self, key, quick=False, pg=1, *args, **kwargs):
+        try:
+            pg = int(pg or 1)
+        except Exception:
+            pg = 1
+        if pg < 1:
+            pg = 1
         if not key or not key.strip():
             return {'list': [], 'page': pg, 'pagecount': 1, 'limit': 0, 'total': 0}
         try:
-            encoded_key = urllib.parse.quote(key.strip())
+            encoded_key = urllib.parse.quote(key.strip(), safe='')
             url = f"{self.host}search_result.php?search_id={encoded_key}&search_type=search_videos&min_duration=&page={pg}"
-            
-            html = self._fetch(url).text
-            data = pq(html)
+
+            rsp = self._search_fetch(url)
+            if rsp is None:
+                return {'list': [], 'page': pg, 'pagecount': 1, 'limit': 0, 'total': 0}
+            data = pq(rsp.text)
             vlist = self._parse_video_items(data)
-            
+
             if not vlist:
                 return {'list': [], 'page': pg, 'pagecount': 1, 'limit': 0, 'total': 0}
-                
+
             return {
                 'list': vlist,
                 'page': pg,
@@ -393,7 +422,7 @@ class Spider(Spider):
                 'limit': len(vlist),
                 'total': 999999
             }
-        except:
+        except Exception:
             return {'list': [], 'page': pg, 'pagecount': 1, 'limit': 0, 'total': 0}
 
     def playerContent(self, flag, id, vipFlags):

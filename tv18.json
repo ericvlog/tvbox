@@ -5,6 +5,34 @@
   "warningText": "禁止任何商业用途，仅限个人学习爬虫原理使用。",
   "sites": [
     {
+      "key": "91porn/py",
+      "name": "91porn[py][免翻]",
+      "type": 3,
+      "api": "https://raw.githubusercontent.com/ericvlog/tvbox/main/resources/tv/py/91porn.py",
+      "searchable": 1,
+      "quickSearch": 1,
+      "filterable": 0,
+      "changeable": 0,
+      "style": {
+        "type": "rect",
+        "ratio": 1.77
+      }
+    },
+    {
+      "key": "九色-py",
+      "name": "九色[py]",
+      "type": 3,
+      "api": "https://raw.githubusercontent.com/ericvlog/tvbox/main/resources/tv/py/jiuse.py",
+      "searchable": 1,
+      "quickSearch": 1,
+      "filterable": 0,
+      "changeable": 0,
+      "style": {
+        "type": "rect",
+        "ratio": 1.6
+      }
+    },
+    {
       "key": "spankbang-lan",
       "name": "SpankBang[网关]",
       "type": 1,
@@ -563,20 +591,6 @@
       }
     },
     {
-      "key": "九色-py",
-      "name": "九色[py]",
-      "type": 3,
-      "api": "https://raw.githubusercontent.com/ericvlog/tvbox/main/resources/tv/py/jiuse.py",
-      "searchable": 1,
-      "quickSearch": 1,
-      "filterable": 0,
-      "changeable": 0,
-      "style": {
-        "type": "rect",
-        "ratio": 1.6
-      }
-    },
-    {
       "key": "Taiav.py",
       "name": "Taiav[py]",
       "type": 3,
@@ -951,20 +965,6 @@
       "quickSearch": 0,
       "filterable": 0,
       "changeable": 0
-    },
-    {
-      "key": "91porn/py",
-      "name": "91porn[py][免翻]",
-      "type": 3,
-      "api": "https://raw.githubusercontent.com/ericvlog/tvbox/main/resources/tv/py/91porn.py",
-      "searchable": 1,
-      "quickSearch": 1,
-      "filterable": 0,
-      "changeable": 0,
-      "style": {
-        "type": "rect",
-        "ratio": 1.77
-      }
     },
     {
       "key": "whostv.py",
