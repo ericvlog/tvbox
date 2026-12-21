@@ -33,7 +33,7 @@ urllib3.disable_warnings()
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36")
 HOME = "https://zh.xhsocial.com/"
-VER = "1.0"
+VER = "1.1"
 PAGE_TTL = 180
 IMG_CACHE = {}
 IMG_LOCK = threading.Lock()
@@ -61,6 +61,8 @@ class Handler(BaseHTTPRequestHandler):
 
     # ------------------------------------------------------------------ util
     def _send(self, code, body=b"", ctype="text/plain; charset=utf-8", extra=None, head=False):
+        if isinstance(body, str):
+            body = body.encode("utf-8")
         try:
             self.send_response(code)
             self.send_header("Content-Type", ctype)
@@ -88,7 +90,7 @@ class Handler(BaseHTTPRequestHandler):
         with PAGE_LOCK:
             hit = PAGE_CACHE.get(url)
             if hit and now - hit[0] < PAGE_TTL:
-                return self._send(200, hit[1], "text/html; charset=utf-8",
+                return self._send(200, hit[1].encode("utf-8"), "text/html; charset=utf-8",
                                   {"Cache-Control": "no-store"}, head)
         try:
             r = SESSION.get(url, timeout=(8, 30), verify=False, allow_redirects=True)
@@ -96,6 +98,8 @@ class Handler(BaseHTTPRequestHandler):
             text = raw.decode("utf-8", "replace")
             if r.status_code != 200:
                 log("[page] %s -> %d" % (url[:90], r.status_code))
+                if r.status_code != 200:
+                    return self._send(502, b"upstream %d" % r.status_code, "text/plain; charset=utf-8", head=head)
             else:
                 with PAGE_LOCK:
                     if len(PAGE_CACHE) > 120:
