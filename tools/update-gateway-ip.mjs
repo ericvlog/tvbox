@@ -5,6 +5,7 @@
  * 现在有两个本机网关源：
  *   spankbang-lan  -> http://<IP>:8080/api.php/provide/vod/
  *   sexkbj-lan     -> http://<IP>:8081/api.php/provide/vod/
+ *   xhamster-lan   -> http://<IP>:8087/api.php/provide/vod/   （v1.2 起是 CMS 门面，type 1）
  *
  * 用手机热点上网，IP 每次都不一样，手改容易漏。
  *
@@ -30,7 +31,8 @@ const TARGETS = [
   // py 源不换 api，只把网关前缀塞进 ext（列表仍由 py 自己在盒子里抓）
   { key: 'fullx-py', port: 8085, site: 'fullx-gateway', field: 'ext' },
   { key: 'krx18-lan', port: 8086, site: 'krx18-gateway' },
-  { key: 'xhamster-py', keys: ['Xhamster/嗷', 'csp_XYQHiker_xHamster'], port: 8087, site: 'xhamster-gateway', field: 'ext' },
+  // xHamster 2026-12-22 起改为 type 1 直吃网关门面 API（不再走 py/ext）
+  { key: 'xhamster-lan', keys: ['Xhamster/嗷', 'csp_XYQHiker_xHamster'], port: 8087, site: 'xhamster-gateway' },
 ];
 const CONFIGS = ['tv18.json', 'tv18-standalone.json'];
 
