@@ -101,7 +101,10 @@ class Spider(Spider):
 
     def homeVideoContent(self):
         data = self.getpq()
-        return {'list': self.getlist(data(".thumb-list--sidebar .thumb-list__item"))}
+        vlist = self._list_from_json()
+        if not vlist:
+            vlist = self.getlist(data(".thumb-list--sidebar .thumb-list__item"))
+        return {'list': vlist}
 
     def categoryContent(self, tid, pg, filter, extend):
         extend = extend if isinstance(extend, dict) else {}
@@ -119,7 +122,9 @@ class Spider(Spider):
             if 'two_click_' in tid:
                 tid = tid.split('click_')[-1]
             data = self.getpq(f'{tid}{extend.get("type", "")}/{pg}')
-            vdata = self.getlist(data(".thumb-list--sidebar .thumb-list__item"))
+            vdata = self._list_from_json()
+            if not vdata:
+                vdata = self.getlist(data(".thumb-list--sidebar .thumb-list__item"))
         elif tid == '/channels':
             data = self.getpq(f'{tid}/{pg}')
             for i in self._channels(self.getjsdata(data)):
@@ -215,7 +220,9 @@ class Spider(Spider):
         except Exception:
             pg = 1
         data = self.getpq(f'/search/{quote(str(key).strip(), safe="")}?page={pg}')
-        vlist = self.getlist(data(".thumb-list--sidebar .thumb-list__item"))
+        vlist = self._list_from_json()
+        if not vlist:
+            vlist = self.getlist(data(".thumb-list--sidebar .thumb-list__item"))
         return {
             'list': vlist,
             'page': pg,
@@ -276,8 +283,107 @@ class Spider(Spider):
         return vlist
 
     def getjsdata(self, data):
+        j = self._initials()
+        if j:
+            return j
         vhtml = data("script[id='initials-script']").text()
         return json.loads(vhtml.split('initials=', 1)[-1].rstrip().rstrip(';'))
+
+    # 列表数据优先读页面内嵌的 window.initials JSON：服务端 HTML 里很多条目是骨架屏占位
+    # （只有 <div class="... thumb-list__item"> 没有标题/封面），JSON 里字段齐全。
+    def _initials(self):
+        txt = self._last_text or ''
+        i = txt.find('window.initials')
+        if i >= 0:
+            i = txt.find('=', i) + 1
+        else:
+            i = txt.find('initials=')
+            if i < 0:
+                return {}
+            i += len('initials=')
+        while i < len(txt) and txt[i] in ' \r\n\t':
+            i += 1
+        if i >= len(txt) or txt[i] != '{':
+            return {}
+        depth, in_str, esc, quote_ch = 0, False, False, ''
+        j = i
+        n = len(txt)
+        while j < n:
+            c = txt[j]
+            if in_str:
+                if esc:
+                    esc = False
+                elif c == '\\':
+                    esc = True
+                elif c == quote_ch:
+                    in_str = False
+            else:
+                if c == '"' or c == "'":
+                    in_str, quote_ch = True, c
+                elif c == '{':
+                    depth += 1
+                elif c == '}':
+                    depth -= 1
+                    if depth == 0:
+                        try:
+                            return json.loads(txt[i:j + 1])
+                        except Exception:
+                            return {}
+            j += 1
+        return {}
+
+    def _fmt_duration(self, sec):
+        try:
+            sec = int(sec)
+        except Exception:
+            return ''
+        if sec <= 0:
+            return ''
+        h, r = divmod(sec, 3600)
+        m, s = divmod(r, 60)
+        return f'{h}:{m:02d}:{s:02d}' if h else f'{m:02d}:{s:02d}'
+
+    def _videos(self, j):
+        if not isinstance(j, dict):
+            return []
+        lp = j.get('layoutPage') if isinstance(j.get('layoutPage'), dict) else {}
+        cands = []
+        for src in (lp, j):
+            vlp = src.get('videoListProps')
+            if isinstance(vlp, dict):
+                cands.append(vlp.get('videoThumbProps'))
+            sr = src.get('searchResult')
+            if isinstance(sr, dict):
+                cands.append(sr.get('videoThumbProps'))
+            tv = src.get('trendingVideoListProps')
+            if isinstance(tv, dict):
+                cands.append(tv.get('videoThumbProps'))
+        for c in cands:
+            if c:
+                return c
+        return []
+
+    def _list_from_json(self):
+        try:
+            j = self._initials()
+        except Exception:
+            return []
+        vlist = []
+        for it in self._videos(j):
+            try:
+                pic = it.get('thumbURL') or it.get('imageURL') or ''
+                views = it.get('views')
+                vlist.append({
+                    'vod_id': it.get('pageURL') or '',
+                    'vod_name': it.get('title') or '',
+                    'vod_pic': self._pic(pic),
+                    'vod_year': str(views) if views else '',
+                    'vod_remarks': self._fmt_duration(it.get('duration')),
+                    'style': {'ratio': 1.33, 'type': 'rect'}
+                })
+            except Exception:
+                continue
+        return vlist
 
     def _channels(self, j):
         lp = j.get('layoutPage') or {}
