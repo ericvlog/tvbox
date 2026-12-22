@@ -19,6 +19,10 @@ BASE = (sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8087").rstrip("/
 API = BASE + "/api.php/provide/vod/"
 S = requests.Session()
 S.headers.update({"User-Agent": "okhttp/3.15"})
+try:
+    VER = S.get(BASE + "/", timeout=10).json().get("ver", "")
+except Exception:
+    VER = ""
 
 fails = []
 
@@ -78,16 +82,115 @@ check("pornstars 文件夹列表", len(rows) >= 10 and all(x.get("vod_tag") == "
 sub, dt = get_json({"ac": "detail", "t": rows[0]["vod_id"], "pg": "1"})
 check("进明星 %s 出视频" % rows[0]["vod_id"], len(sub.get("list") or []) >= 5 and sub["list"][0]["vod_id"].startswith("http"), "%.2fs %d 条" % (dt, len(sub.get("list") or [])))
 
-print("== 5. 文件夹: 类别组")
+print("== 5. 类别组（v1.4 起：主分类 tab + filters 子分类下拉，不再回 folder 列表）")
 groups = [c for c in classes if c["type_id"].startswith("cg:")]
-print("  groups:", len(groups))
+home_filters = home.get("filters") or {}
+print("  groups:", len(groups), "| with filters:", len(home_filters))
+check("13 个类别组都带 filters", all(g["type_id"] in home_filters for g in groups), "%d/%d" % (sum(1 for g in groups if g["type_id"] in home_filters), len(groups)))
+check("类别组不是 folder tab (无 type_flag=1)", all(g.get("type_flag") != "1" for g in groups))
+check("filters 每个组是 key=cat 的下拉且选项非空", all(
+    isinstance(home_filters.get(g["type_id"]), list) and home_filters[g["type_id"]][0].get("key") == "cat"
+    and len(home_filters[g["type_id"]][0].get("value") or []) >= 2
+    and all(v.get("n") and v.get("v") for v in home_filters[g["type_id"]][0]["value"])
+    for g in groups))
 for g in groups[:3]:
     j, dt = get_json({"ac": "detail", "t": g["type_id"], "pg": "1"})
     rows = j.get("list") or []
-    ok = len(rows) >= 3 and all(x.get("vod_tag") == "folder" and x.get("vod_id", "").startswith("cat:") for x in rows)
-    check("组 %s(%s)" % (g["type_name"], g["type_id"]), ok, "%.2fs %d 个子分类" % (dt, len(rows)))
+    ok = len(rows) >= 10 and rows[0]["vod_id"].startswith("http") and all("vod_tag" not in x for x in rows)
+    check("组 %s(%s) 默认子分类出视频" % (g["type_name"], g["type_id"]), ok, "%.2fs %d 条 pagecount=%s" % (dt, len(rows), j.get("pagecount")))
+    check("组 %s 翻页响应仍带 filters" % g["type_id"], g["type_id"] in (j.get("filters") or {}))
+
+# FongMi type 1：filters 选中的项以 f=<JSON> 发回来（extend）
+vals = home_filters["cg:age"][0]["value"]
+slug = next(v["v"] for v in vals if v["v"] == "milf")
+f = json.dumps({"cat": slug}, ensure_ascii=False)
+j, dt = get_json({"ac": "detail", "t": "cg:age", "pg": "1", "f": f})
+rows = j.get("list") or []
+check("cg:age + f={cat:milf} 出视频", len(rows) >= 20 and rows[0]["vod_id"].startswith("http"), "%.2fs %d 条 pagecount=%s" % (dt, len(rows), j.get("pagecount")))
+print("   top:", (rows[0]["vod_name"][:50] if rows else ""))
+j2, dt = get_json({"ac": "detail", "t": "cg:age", "pg": "2", "f": f})
+ids1 = {x["vod_id"] for x in rows}
+ids2 = {x["vod_id"] for x in j2.get("list") or []}
+check("cg:age + f 翻第 2 页不重复", len(ids2) >= 20 and len(ids1 & ids2) == 0, "%.2fs %d 条" % (dt, len(ids2)))
+
+# 每个组的第一个子分类都能出片（逐组冒烟；网络抖动允许重试一次）
+for g in groups:
+    first_v = home_filters[g["type_id"]][0]["value"][0]
+    ff = json.dumps({"cat": first_v["v"]}, ensure_ascii=False)
+    okk, dtt, n = False, 0.0, 0
+    for attempt in range(2):
+        try:
+            jj, dtt = get_json({"ac": "detail", "t": g["type_id"], "pg": "1", "f": ff})
+            rr = jj.get("list") or []
+            n = len(rr)
+            okk = n >= 10 and rr[0]["vod_id"].startswith("http")
+            if okk:
+                break
+        except Exception as e:
+            print("   retry %s: %s" % (g["type_id"], e))
+    check("组 %s 首项 %s(%s) 出视频" % (g["type_id"], first_v["n"], first_v["v"]), okk, "%.2fs %d 条" % (dtt, n))
+
 j, dt = get_json({"ac": "detail", "t": "cat:milf", "pg": "1"})
-check("cat:milf 出视频", len(j.get("list") or []) >= 10 and j["list"][0]["vod_id"].startswith("http"), "%.2fs %d 条" % (dt, len(j.get("list") or [])))
+check("旧写法 cat:milf 仍兼容出视频", len(j.get("list") or []) >= 10 and j["list"][0]["vod_id"].startswith("http"), "%.2fs %d 条" % (dt, len(j.get("list") or [])))
+
+print("== 5b. 排序 / 时间范围筛选（v1.5）")
+def fkeys(tid):
+    return [x.get("key") for x in (home_filters.get(tid) or [])]
+def fvals(tid, key):
+    for x in home_filters.get(tid) or []:
+        if x.get("key") == key:
+            return [v["v"] for v in x.get("value") or []]
+    return []
+for tid in ("chinese", "4k", "best"):
+    check("filters 含 %s 的 sort/range" % tid, "sort" in fkeys(tid) and "range" in fkeys(tid), str(fkeys(tid)))
+check("cg:age 三个筛选 cat/sort/range 且 cat 仍第一", fkeys("cg:age")[:3] == ["cat", "sort", "range"], str(fkeys("cg:age")))
+sort_v = fvals("cg:age", "sort")
+range_v = fvals("cg:age", "range")
+for v in ("featured", "newest", "best", "most-viewed", "most-commented"):
+    check("排序选项含 %s" % v, v in sort_v)
+check("范围选项 9 个（全部/1天/7天/30天/2026..2022）", range_v == ["any", "daily", "weekly", "monthly", "year-2026", "year-2025", "year-2024", "year-2023", "year-2022"], str(range_v))
+check("best 排序不含 newest（上游根页没有）", "newest" not in fvals("best", "sort") and "best" in fvals("best", "sort"), str(fvals("best", "sort")))
+
+def first_ids(tid, fobj, pg="1"):
+    params = {"ac": "detail", "t": tid, "pg": pg}
+    if fobj is not None:
+        params["f"] = json.dumps(fobj, ensure_ascii=False)
+    jj, dtt = get_json(params)
+    rr = jj.get("list") or []
+    return jj, [x["vod_id"] for x in rr], dtt
+
+j_feat, ids_feat, _ = first_ids("cg:age", {"cat": "milf"})
+j_new, ids_new, dt = first_ids("cg:age", {"cat": "milf", "sort": "newest"})
+check("cg:age 最新 出视频且与趋势不同", len(ids_new) >= 20 and ids_new[0].startswith("http") and ids_new[0] != ids_feat[0], "%.2fs %d 条 pagecount=%s" % (dt, len(ids_new), j_new.get("pagecount")))
+j_new2, ids_new2, dt = first_ids("cg:age", {"cat": "milf", "sort": "newest"}, pg="2")
+check("cg:age 最新 p2 与 p1 不重复", len(ids_new2) >= 20 and not (set(ids_new2) & set(ids_new)), "%.2fs %d 条" % (dt, len(ids_new2)))
+# 默认（featured/any）与不带 f 的默认子分类结果一致
+j_def, ids_def, _ = first_ids("cg:age", {"cat": "milf", "sort": "featured", "range": "any"})
+check("featured/any 等价于默认页（未拼排序段）", ids_def == ids_feat, "%d vs %d" % (len(ids_def), len(ids_feat)))
+j_bad, ids_bad, _ = first_ids("cg:age", {"cat": "milf", "sort": "<bad>", "range": "bad"})
+check("非法 sort/range 回退默认页", ids_bad == ids_feat)
+
+seen_first = {}
+for tid, fobj, name in [
+    ("cg:age", {"cat": "milf", "sort": "most-viewed", "range": "weekly"}, "cg:age milf 浏览量/7天"),
+    ("cg:age", {"cat": "milf", "sort": "most-commented", "range": "monthly"}, "cg:age milf 评论/30天"),
+    ("cg:age", {"cat": "milf", "sort": "best", "range": "year-2025"}, "cg:age milf 最佳/2025年"),
+    ("chinese", {"sort": "newest"}, "chinese 最新"),
+    ("chinese", {"sort": "most-viewed", "range": "weekly"}, "chinese 浏览量/7天"),
+    ("chinese", {"sort": "most-commented", "range": "monthly"}, "chinese 评论/30天"),
+    ("4k", {"sort": "newest"}, "4k 最新"),
+    ("4k", {"sort": "best", "range": "weekly"}, "4k 最佳/7天"),
+    ("4k", {"sort": "most-viewed", "range": "year-2024"}, "4k 浏览量/2024年"),
+    ("best", {"sort": "best", "range": "weekly"}, "best 评级/7天"),
+    ("best", {"sort": "most-viewed", "range": "monthly"}, "best 浏览量/30天"),
+    ("best", {"sort": "most-commented", "range": "daily"}, "best 评论/1天"),
+]:
+    jj, ids, dtt = first_ids(tid, fobj)
+    ok = jj.get("code") == 1 and len(ids) >= 5 and ids[0].startswith("http")
+    check("筛选 %s" % name, ok, "%.2fs %d 条 pagecount=%s first=%s" % (dtt, len(ids), jj.get("pagecount"), (ids[0].rsplit("/", 1)[-1][:36] if ids else "")))
+    seen_first[name] = ids[0] if ids else ""
+check("同组三种排序首条互不相同", len({seen_first.get("cg:age milf 浏览量/7天"), seen_first.get("cg:age milf 评论/30天")}) == 2)
+check("4k 默认(featured) 与最新首条不同", ids_def and first_ids("4k", None)[1][0] != seen_first.get("4k 最新"))
 
 print("== 6. 搜索")
 key = "milf"
@@ -112,7 +215,7 @@ d, dt = get_json({"ac": "detail", "ids": vid})
 row = (d.get("list") or [{}])[0]
 check("详情返回 1 条", len(d.get("list") or []) == 1, "%.2fs" % dt)
 print("   name:", row.get("vod_name"), "| remarks:", row.get("vod_remarks"), "| content tail:", str(row.get("vod_content"))[-30:])
-check("详情字段", bool(row.get("vod_name") and row.get("vod_pic") and row.get("vod_content", "").endswith("[xHamster网关 v%s]" % "1.2")))
+check("详情字段", bool(row.get("vod_name") and row.get("vod_pic") and row.get("vod_content", "").endswith("[xHamster网关 v%s]" % VER)))
 check("vod_play_from/url 分隔符", row.get("vod_play_from") == "xHamster" and "$" in row.get("vod_play_url", ""))
 play = row["vod_play_url"].split("$")[1]
 print("   play:", play[:110])

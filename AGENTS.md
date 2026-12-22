@@ -3,6 +3,17 @@
 > 给接手的 AI 看。这份文件把「这个项目是什么、坑在哪、怎么验证」讲清楚，
 > 让另一个 AI 不用重新踩一遍。
 
+## 先读这条：技能是唯一入口
+
+任何 TVBox / 影视源相关的改动（改站点、改网关、改 `tvbox.json` 配置、修播放/搜索/列表），
+**动手前先加载 `tvbox-spider-forge` 技能**（`C:\Users\plsharevme\.dsh\skills\tvbox-spider-forge\SKILL.md`），
+按它的判定顺序和已知坑来做；不要靠记忆直接改。
+
+改完收尾必须：
+1. 实测（本地 selftest + 真机日志或真实请求），记下关键数字；
+2. 把这次的新发现/新坑写回技能对应章节（过时内容直接替换，不要追加矛盾的旧说法）；
+3. 同步更新本文件里受影响的源数、版本、端口等数字。
+
 ## 项目是什么
 
 一份 **TVBox（电视端播放器）的 18+ 内容订阅配置**，已修复并托管在
@@ -193,6 +204,17 @@ et::ERR_ABORTED\、零事件，看起来像被反调试封了。
 
 ## 当前端口与源
 
-8080 spankbang / 8081 sexkbj / 8082 erome / **8083 cinejoy(v2)** / 8084 heroero；
-配置 371 源，前五条：spankbang-lan, sexkbj-lan, erome-lan, heroero-py, cinejoy-lan。
+8080 spankbang / 8081 sexkbj / 8082 erome / **8083 cinejoy(v2)** / 8084 heroero / 8085 fullx-py / 8086 krx18 / **8087 xhamster（网关 v1.5，CMS 门面 type 1）**；
+配置 374 源，前五条：spankbang-lan, sexkbj-lan, erome-lan, heroero-py, cinejoy-lan。
 cinejoy 的播放地址缓存写在 \	box-gateway\cinejoy_play.json\（抓一次永久有效，失效自动重抓）。
+
+xHamster（8087，`tools/gateway/xhamster_gateway.py` ↔ 部署目录 `C:\Users\plsharevme\tvbox-gateway\xhamster_gateway.py`，由 `start-xhamster.cmd` 守护）：
+- 两条源 `Xhamster/嗷`、`csp_XYQHiker_xHamster` 均为 `type:1`，`api = http://<本机IP>:8087/api.php/provide/vod/`（`filterable:0` 是上游遗留字段，FongMi 不读）；
+  `update-gateway-ip.mjs` 的 TARGETS 里是 `{key:'xhamster-lan', keys:[…], port:8087, site:'xhamster-gateway'}`（改 `api` 字段）。旧版「py 源 + ext」写法已废弃。
+- 门面接口：`/`（ver）、`/api.php/provide/vod/`（ac=list 分类 / ac=videolist&t=<tid>&pg=&f=<json> / ac=detail&ids= / wd= 搜索）、`/page`、`/img`、`/hls`。
+  `ac=list` 返回的 `filters` 里 13 个 `cg:<组id>`（production/actions/fetish/orientation/age/ethnicity/body/hair/numberOfPeople/sexToys/apparel/scenario/location）
+  各带三个下拉：`cat` 子分类（全量 409 项，来自上游 `/categories` 的 `layoutPage.popular.assignable`）、`sort` 排序（featured 趋势/newest 最新/best 最佳/most-viewed 浏览量/most-commented 评论）、`range` 时间（any 全部/daily 1天/weekly 7天/monthly 30天/year-2026…year-2022）；选中后客户端发 `f={"cat":"<slug>","sort":"newest","range":"weekly"}`（只发选中的键），网关拼上游 `/categories/<slug>/<sort>[/<range>]/<pg>`（默认 featured/any 不带段，newest 不带 range），无 f 用组内首项。`chinese`、`4k` 带 `sort`+`range`；`best` 带 `sort`（按评级/浏览量/评论，上游根页无 newest）+`range`（走 `/best|/most-viewed|/most-commented/<range>/<pg>`）。
+  v1.5 已用 `selftest_xhamster.py` 第 5b 节 + 全量实测 ALL PASS（`filters` 16 个键；`cg:age milf newest` 46 条/100 页、p1/p2 零重复；非法值回退默认页；4K 默认 50 条在 trending、排序后 46 条在 videoList）。
+  `channels`/`pornstars` 仍是 `type_flag:"1"` 文件夹 tab。视频详情 master m3u8 已从 AV1 强制换成 H.264。
+- 版本号看 `GET http://127.0.0.1:8087/` 的 `ver`，当前 1.5（详情 `vod_content` 尾标同版本）；自检 `python tools/gateway/selftest_xhamster.py http://127.0.0.1:8087`，当前 ALL PASS。
+- 2026-12-22 已实测：13 组筛选条全出视频、翻页零重复、详情/播放/Range/封面均通；盒子侧 adb（10.187.72.1:5555）当次不在线，真机 logcat 未取到。

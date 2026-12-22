@@ -58,6 +58,9 @@ class Spider(Spider):
         return url
 
     def _media(self, url):
+        # 上游 master 只给 AV1（.av1.mp4.m3u8），部分盒子解不了 → 换同一路径的 H.264 master。
+        if url and '.av1.' in url:
+            url = url.replace('.av1.', '.h264.', 1)
         if url and self.gw:
             return self._gw_url('/hls', url)
         return url
@@ -192,6 +195,8 @@ class Spider(Spider):
                     if mm:
                         link = mm.group(1)
                         break
+        if link and '.av1.' in link:
+            link = link.replace('.av1.', '.h264.', 1)
         if link:
             ggggx = f"爱优腾$666_{self._media(link)}"
         else:

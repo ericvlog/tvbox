@@ -8,12 +8,12 @@
 #     /page?u=   抓页面 HTML（py 源所有页面请求都走这里）
 #     /img?u=    抓封面，webp 统一转 JPEG（部分盒子解不了 webp）
 #     /hls?u=    抓 m3u8 并改写里边的 URL；分片/视频直接流式转发（支持 Range）
-#     /api.php/provide/vod/  MacCMS 门面（v1.2）：TVBox type 1 直接吃 JSON，
+#     /api.php/provide/vod/  MacCMS 门面（v1.4）：TVBox type 1 直接吃 JSON，
 #                 盒子不需要跑 py，也不直接碰 *.xhcdn.com
 #
 # 用法：
 #   python xhamster_gateway.py --port 8087 --log xhamster-gateway.log
-#   tv18.json 的两个 xhamster py 条目 ext 填 http://<本机IP>:8087
+#   tv18.json 的两个 xhamster 条目 api 填 http://<本机IP>:8087/api.php/provide/vod/
 
 import argparse
 import io
@@ -36,7 +36,19 @@ urllib3.disable_warnings()
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36")
 HOME = "https://zh.xhsocial.com/"
-VER = "1.2"
+# 1.3: 上游详情页 preload 只给 AV1 master；部分盒子（X96/X10 Android 11）解不了 av1 → 黑屏/卡住。
+#      网关统一把 `.av1.` 换成 `.h264.`（同一签名路径，上游 200，H.264 master 有 144p~1080p 全档）。
+# 1.4: 分类改成 spankbang 那种「主分类 tab → 筛选条里选副分类」：
+#      13 个类别组（cg:<组id>）不再回 folder 列表，而是各自带一个 filters[key=cat] 的子分类下拉
+#      （选项来自 /categories 的 popular.assignable，组内全部条目）；客户端发来的 f={"cat":"<slug>"}
+#      直接映射到上游 `/categories/<slug>/<pg>` 拉真实视频列表。不带 f 时默认取组内第一个子分类。
+#      旧的 t=cat:<slug> 写法继续兼容。
+# 1.5: 筛选条加「排序 / 时间范围」（上游 categoryInfoProps.videoFiltersProps）：
+#      cg:<组id> / chinese / 4k / best 在子分类之外再带 sort、range 两个下拉，客户端以
+#      f={"cat":"milf","sort":"newest","range":"weekly"} 发回。上游排序是路径段：
+#      /categories/<slug>/<sort>[/<range>]/<pg>，根页 /<sort>[/<range>]/<pg>；
+#      featured(趋势) 不带排序段，range=any 不带范围段；newest 上游不吃 range（忽略）。
+VER = "1.5"
 PAGE_TTL = 180
 IMG_CACHE = {}
 IMG_LOCK = threading.Lock()
@@ -52,6 +64,16 @@ DETAIL_TTL = 900
 BLANK_PIC = ("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4"
              "2mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==")
 SAFE_SLUG = re.compile(r"^[A-Za-z0-9_\-.~%]+$")
+# 排序：值 = 上游路径段，n = 给用户看的中文。第一个是默认（与上游默认一致）。
+SORT_OPTS = [("featured", "趋势"), ("newest", "最新"), ("best", "最佳"),
+             ("most-viewed", "浏览量"), ("most-commented", "评论")]
+# 根页「最佳」上游只有 评级/浏览量/评论 三种排序（/best、/most-viewed、/most-commented），没有 newest。
+BEST_SORT_OPTS = [("best", "按评级"), ("most-viewed", "浏览量"), ("most-commented", "评论")]
+RANGE_OPTS = [("any", "全部"), ("daily", "1天"), ("weekly", "7天"), ("monthly", "30天"),
+              ("year-2026", "2026年"), ("year-2025", "2025年"), ("year-2024", "2024年"),
+              ("year-2023", "2023年"), ("year-2022", "2022年")]
+SORT_VALUES = {v for v, _ in SORT_OPTS}
+RANGE_VALUES = {v for v, _ in RANGE_OPTS}
 
 SESSION = requests.Session()
 SESSION.headers.update({
@@ -180,8 +202,46 @@ def facade_classes():
         {"type_id": "pornstars", "type_name": "明星", "type_flag": "1"},
     ]
     for g in _cat_groups():
-        out.append({"type_id": "cg:%s" % g.get("id"), "type_name": g.get("name") or str(g.get("id")),
-                    "type_flag": "1"})
+        # 不再标 type_flag=1：这是普通分类 tab，列表里直接是视频，子分类走筛选条
+        out.append({"type_id": "cg:%s" % g.get("id"), "type_name": g.get("name") or str(g.get("id"))})
+    return out
+
+
+def _group_items(g):
+    """组内子分类 → [{"n": 中文名, "v": slug}]（按上游顺序、去重）。"""
+    vals = []
+    seen = set()
+    for it in g.get("items") or []:
+        if not isinstance(it, dict):
+            continue
+        slug = _slug(it.get("url"))
+        if not slug or slug in seen or not SAFE_SLUG.match(slug):
+            continue
+        seen.add(slug)
+        vals.append({"n": it.get("name") or slug, "v": slug})
+    return vals
+
+
+def facade_filters(classes=None):
+    """filters：cg:<组id> 带 子分类(cat)+排序(sort)+时间范围(range)，chinese/4k/best 带 sort(+range)。
+    客户端选完会以 f={"cat":"<slug>","sort":"newest","range":"weekly"} 带回来（key 与客户端默认值保持一致）。"""
+    sort_v = [{"n": n, "v": v} for v, n in SORT_OPTS]
+    best_v = [{"n": n, "v": v} for v, n in BEST_SORT_OPTS]
+    range_v = [{"n": n, "v": v} for v, n in RANGE_OPTS]
+    out = {}
+    for g in _cat_groups():
+        gid = str(g.get("id") or "")
+        vals = _group_items(g)
+        if gid and vals:
+            out["cg:" + gid] = [{"key": "cat", "name": "子分类", "value": vals},
+                                {"key": "sort", "name": "排序", "value": sort_v},
+                                {"key": "range", "name": "时间", "value": range_v}]
+    out["chinese"] = [{"key": "sort", "name": "排序", "value": sort_v},
+                      {"key": "range", "name": "时间", "value": range_v}]
+    out["4k"] = [{"key": "sort", "name": "排序", "value": sort_v},
+                 {"key": "range", "name": "时间", "value": range_v}]
+    out["best"] = [{"key": "sort", "name": "排序", "value": best_v},
+                   {"key": "range", "name": "时间", "value": range_v}]
     return out
 
 
@@ -246,10 +306,15 @@ def _videos_from_page(url, kind, host):
     if kind in ("newest", "best", "channel"):
         lp = data.get("layoutPage") or {}
         items = (lp.get("videoListProps") or {}).get("videoThumbProps") or []
+        if not items:
+            # 4k 的默认排序（featured）把片子放在 trendingVideoListProps 里，其他排序在 videoListProps
+            items = (lp.get("trendingVideoListProps") or {}).get("videoThumbProps") or []
         last = (lp.get("paginationProps") or {}).get("lastPageNumber") or 1
     elif kind == "4k":
         lp = data.get("layoutPage") or {}
         items = (lp.get("trendingVideoListProps") or {}).get("videoThumbProps") or []
+        if not items:
+            items = (lp.get("videoListProps") or {}).get("videoThumbProps") or []
         last = (lp.get("paginationProps") or {}).get("lastPageNumber") or 1
     elif kind == "category":
         pc = data.get("pagesCategoryComponent") or {}
@@ -283,23 +348,60 @@ def _videos_from_page(url, kind, host):
     return rows, max(last, 1)
 
 
-def facade_category(tid, pg, host):
+def _group_default_slug(gid):
+    for g in _cat_groups():
+        if str(g.get("id")) == str(gid):
+            vals = _group_items(g)
+            return vals[0]["v"] if vals else ""
+    return ""
+
+
+def _sort_url(prefix, pg, sort="", rng=""):
+    """拼上游排序/范围 URL。prefix 形如 'categories/milf'、'4k'、'best'、''（根页）。
+    规则（实测）：
+      featured/空 → 不带排序段（默认页）；newest → 只有 /newest/<pg>（上游不吃 range）；
+      其余 sort 段后可选 range 段（any/空 不带）。"""
+    sort = (sort or "").strip()
+    rng = (rng or "").strip()
+    if sort == "featured":
+        sort = ""
+    if sort not in SORT_VALUES:
+        sort = ""
+    if rng not in RANGE_VALUES or rng == "any":
+        rng = ""
+    base = (HOME + prefix + "/") if prefix else HOME
+    if not sort:
+        return base + "%d" % pg
+    segs = [sort]
+    if rng and sort != "newest":
+        segs.append(rng)
+    return base + "/".join(segs) + "/%d" % pg
+
+
+def facade_category(tid, pg, host, sub="", sort="", rng=""):
     tid = (tid or "").strip()
     pg = _safe_int(pg)
     q = lambda s: urllib.parse.quote(s, safe="")
     if tid in ("", "newest"):
         return _videos_from_page(HOME + "newest/%d" % pg, "newest", host)
     if tid == "best":
-        return _videos_from_page(HOME + "best/%d" % pg, "best", host)
+        s = sort if sort in ("most-viewed", "most-commented") else "best"
+        r = rng if (rng in RANGE_VALUES and rng != "any") else ""
+        return _videos_from_page(HOME + s + "/" + (r + "/" if r else "") + "%d" % pg, "best", host)
     if tid == "4k":
-        return _videos_from_page(HOME + "4k/%d" % pg, "4k", host)
+        return _videos_from_page(_sort_url("4k", pg, sort, rng), "4k", host)
     if tid == "chinese":
-        return _videos_from_page(HOME + "categories/chinese/%d" % pg, "category", host)
+        return _videos_from_page(_sort_url("categories/chinese", pg, sort, rng), "category", host)
     if tid == "channels":
         return _folder_channels(pg, host), 1
     if tid == "pornstars":
         return _folder_pornstars(pg, host), 1
     if tid.startswith("cg:"):
+        slug = (sub or "").strip()
+        if not slug or not SAFE_SLUG.match(slug):
+            slug = _group_default_slug(tid[3:])
+        if slug:
+            return _videos_from_page(_sort_url("categories/" + q(slug), pg, sort, rng), "category", host)
         return facade_group(tid[3:], host), 1
     if tid.startswith("cat:"):
         slug = tid[4:]
@@ -336,9 +438,18 @@ def _find_m3u8(html):
         if "preload" in tag and "m3u8" in tag:
             m = re.search(r'href=["\']([^"\']+)["\']', tag)
             if m:
-                return _html.unescape(m.group(1))
+                return _prefer_h264(_html.unescape(m.group(1)))
     m = re.search(r'https?://[^"\'\s<>\\]+?\.m3u8[^"\'\s<>\\]*', html)
-    return _html.unescape(m.group(0)) if m else ""
+    return _prefer_h264(_html.unescape(m.group(0))) if m else ""
+
+
+def _prefer_h264(m3u8):
+    """AV1 master 换成同路径的 H.264 master（`.av1.mp4.m3u8` -> `.h264.mp4.m3u8`）。"""
+    if not m3u8:
+        return m3u8
+    if ".av1." in m3u8:
+        return m3u8.replace(".av1.", ".h264.", 1)
+    return m3u8
 
 
 def _token_ttl(m3u8):
@@ -367,7 +478,7 @@ def facade_detail(url, host):
         if r.status_code != 200:
             raise RuntimeError("detail upstream %d" % r.status_code)
         html = r.text
-        m3 = _find_m3u8(html)
+        m3 = _prefer_h264(_find_m3u8(html))
         if not m3:
             raise RuntimeError("no m3u8 found")
         title = _meta(html, "og:title")
@@ -437,13 +548,41 @@ class Handler(BaseHTTPRequestHandler):
         pg_raw = one("pg", "1")
         wd = one("wd")
         ids = one("ids")
+        # TVBox 筛选条：客户端把选中的筛选键值以 JSON 放在 f=（type 1 站点；见 FongMi SiteApi）。
+        # 例：f={"cat":"milf"} → 用 milf 这个子分类去拉 /categories/milf/<pg>
+        _fobj = {}
+        _fraw = (one("f") or "").strip()
+        if _fraw:
+            try:
+                _parsed = json.loads(_fraw)
+                if isinstance(_parsed, dict):
+                    _fobj = _parsed
+            except Exception:
+                _fobj = {}
+
+        def pick_cat():
+            v = _fobj.get("cat")
+            if isinstance(v, dict):
+                v = v.get("v") or v.get("value")
+            if not v:
+                v = one("cat")
+            return v.strip() if isinstance(v, str) else ""
+
+        def pick_f(key, allowed):
+            v = _fobj.get(key)
+            if isinstance(v, dict):
+                v = v.get("v") or v.get("value")
+            if not isinstance(v, str):
+                v = one(key)
+            v = (v or "").strip()
+            return v if v in allowed else ""
 
         def pack(rows, page, last, classes, code=1, msg="数据列表"):
             out = {"code": code, "msg": msg, "page": page, "pagecount": max(1, last),
                    "limit": len(rows), "total": max(len(rows), last * 20), "list": rows}
             if classes is not None:
                 out["class"] = classes
-                out["filters"] = {}
+                out["filters"] = facade_filters(classes)
             return out
 
         try:
@@ -467,7 +606,10 @@ class Handler(BaseHTTPRequestHandler):
             if not tid:
                 rows, last = facade_category("newest", "1", host)
                 return self._json(pack(rows, 1, last, classes), head)
-            rows, last = facade_category(tid, pg_raw, host)
+            rows, last = facade_category(tid, pg_raw, host,
+                                         sub=pick_cat() if tid.startswith("cg:") else "",
+                                         sort=pick_f("sort", SORT_VALUES),
+                                         rng=pick_f("range", RANGE_VALUES))
             return self._json(pack(rows, _safe_int(pg_raw), last, classes), head)
         except Exception as e:
             log("[cms] fail %s: %s" % (self.path[:140], e))
