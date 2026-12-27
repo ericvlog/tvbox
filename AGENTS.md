@@ -204,9 +204,25 @@ et::ERR_ABORTED\、零事件，看起来像被反调试封了。
 
 ## 当前端口与源
 
-8080 spankbang / 8081 sexkbj / 8082 erome / **8083 cinejoy(v2)** / 8084 heroero / 8085 fullx-py / 8086 krx18 / **8087 xhamster（网关 v1.5，CMS 门面 type 1）**；
+8080 spankbang / 8081 sexkbj / 8082 erome / **8083 cinejoy(v2)** / 8084 heroero / 8085 fullx-py / 8086 krx18 / **8087 xhamster（网关 v1.5，CMS 门面 type 1）** / **8088 eporner（网关 v1.0，登录态 CMS 门面 type 1）**；
 配置 374 源，前五条：spankbang-lan, sexkbj-lan, erome-lan, heroero-py, cinejoy-lan。
 cinejoy 的播放地址缓存写在 \	box-gateway\cinejoy_play.json\（抓一次永久有效，失效自动重抓）。
+
+**当前网关内网 IP（2026-12-27 实测）：`10.67.42.88`**（Wi-Fi，热点 DHCP 会变；`node tools\update-gateway-ip.mjs --push` 自动同步 9 个网关引用到两份配置）。
+9 个网关（8080–8088）由 `C:\Users\plsharevme\tvbox-gateway\start-all-hidden.vbs` 一次性拉起，约 50 秒全部就绪；`update-gateway-ip.mjs` 只认「该端口返回 `site` 正确」的地址，网关没起时会跳过（exit 1）但已应答的仍会改并 push。
+erome 网关（8082 v1.2）要求登录态：若 feed/liked/saved 空、导航只有 login → 在网关专用 Chrome（CDP 9338）`Page.navigate` 到 `https://www.erome.com/login/google` 借用 profile 里已存的 Google 账号自动恢复，然后 `Network.getAllCookies` 备份到 `C:\Users\plsharevme\tvbox-gateway\erome_cookie.txt`（只做保险，主路径仍是网关 profile）。实测 feed 35 条 / detail 0.4–3.9s / 11 集。
+
+Eporner（8088，`tools/gateway/eporner_gateway.py` ↔ 部署目录 `C:\Users\plsharevme\tvbox-gateway\eporner_gateway.py`，由 `start-eporner.cmd` 守护）：
+- 原 py 源 `eporner/嗷`（type 3，`resources/tv/py/eporner.py`）已改为 `type:1` 网关直连，`name` 改成 `🔍Eporner[网关直连]`，`api = http://<本机IP>:8088/api.php/provide/vod/`（`style` 字段已去掉）；
+  `update-gateway-ip.mjs` 的 TARGETS 里是 `{key:'eporner-lan', keys:['eporner/嗷'], port:8088, site:'eporner-gateway'}`。
+- 登录态复用专用 Chrome profile `%TEMP%\eporner-login-profile`（CDP 9339，`--host-resolver-rules=MAP www.eporner.com 94.75.220.5`），页面已登录 `plsharevme`；cookie 只在 profile 里，不进代码/仓库。
+- 门面接口：`/`（ver v1.0）、`/api.php/provide/vod/`（ac=list 分类 / ac=list&t=<tid>&pg= / ac=videolist&wd= 搜索 / ac=detail&ids= 详情）、`/play/<name>.mp4?u=`（透传 Range，实测 206）、`/img?u=`（封面缓存）。
+- 分类只有三项：`watch-later` 稍后观看（默认首页，无参即它，41 条）、`favourite-videos` 收藏视频（2 条）、`favourite-playlists` 收藏播放列表（`type_flag:"1"` 文件夹，17 个）。
+  列表项 `vod_id` 是绝对视频 URL，`vod_pic` 走本网关 `/img?u=`，`vod_remarks` 形如 `15:26 · 1080p · jackftw`。
+- 播放列表文件夹行：`vod_id="pl:/profile/<owner>/playlist/<code>/<slug>/"`、`vod_tag:"folder"`、`vod_remarks:"544 部"`；点进去客户端发 `ac=detail&t=<该 vod_id>&pg=N`，网关拼 `/profile/<owner>/playlist/<code>/<slug>/<pg>/` 抓视频卡（实测 p1 40 条 0.69s、p2 42 条 0.65s、零重复；另有 Movies 42/42、Hot-Wife 42/42）。
+- 详情 `ac=detail&ids=<视频URL>` 0.8–1.7s，`vod_play_from` 多档（`Eporner-1080p@60fps HD$$$...-240p`），`vod_play_url` 每档 `正片$http://<host>/play/<fid>-<res>.mp4?u=<encoded CDN>`；`vod_content` 尾标 `[Eporner网关 v1.0]`。
+- 版本号看 `GET http://127.0.0.1:8088/` 的 `ver`（当前 v1.0）；自检 `python tools/gateway/selftest_eporner.py http://127.0.0.1:8088`，当前 ALL PASS（首页 41 条 / p2 42 条 / 收藏视频 2 条 / 播放列表 17 个 / 搜索 42 条 / 详情 5 档 / Range 206 1024 字节 / 封面 19867 字节）。
+- 坑：detail 的 JS 里带 `%` 字符，别用 Python `%` 格式化拼 JS，改成 `__VIDEO_URL__` 占位符 + `.replace(json.dumps(url))`，否则报 `not enough arguments for format string`。
 
 xHamster（8087，`tools/gateway/xhamster_gateway.py` ↔ 部署目录 `C:\Users\plsharevme\tvbox-gateway\xhamster_gateway.py`，由 `start-xhamster.cmd` 守护）：
 - 两条源 `Xhamster/嗷`、`csp_XYQHiker_xHamster` 均为 `type:1`，`api = http://<本机IP>:8087/api.php/provide/vod/`（`filterable:0` 是上游遗留字段，FongMi 不读）；

@@ -18,7 +18,7 @@ echo ==========================================================
 echo   TVBox local gateways
 echo   :8080 spankbang   :8081 sexkbj    :8082 erome
 echo   :8083 cinejoy     :8084 heroero   :8085 fullx    :8086 krx18
-echo   :8087 xhamster
+echo   :8087 xhamster    :8088 eporner
 echo ==========================================================
 echo.
 powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "%BASE%\launcher.ps1"

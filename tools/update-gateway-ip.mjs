@@ -6,6 +6,7 @@
  *   spankbang-lan  -> http://<IP>:8080/api.php/provide/vod/
  *   sexkbj-lan     -> http://<IP>:8081/api.php/provide/vod/
  *   xhamster-lan   -> http://<IP>:8087/api.php/provide/vod/   （v1.2 起是 CMS 门面，type 1）
+ *   eporner-lan    -> http://<IP>:8088/api.php/provide/vod/   （登录态 CMS 门面，type 1）
  *
  * 用手机热点上网，IP 每次都不一样，手改容易漏。
  *
@@ -33,6 +34,8 @@ const TARGETS = [
   { key: 'krx18-lan', port: 8086, site: 'krx18-gateway' },
   // xHamster 2026-12-22 起改为 type 1 直吃网关门面 API（不再走 py/ext）
   { key: 'xhamster-lan', keys: ['Xhamster/嗷', 'csp_XYQHiker_xHamster'], port: 8087, site: 'xhamster-gateway' },
+  // Eporner 登录态门面（稍后观看 / 收藏视频 / 收藏播放列表），2026-12-28 起 type 1
+  { key: 'eporner-lan', keys: ['eporner/嗷'], port: 8088, site: 'eporner-gateway' },
 ];
 const CONFIGS = ['tv18.json', 'tv18-standalone.json'];
 

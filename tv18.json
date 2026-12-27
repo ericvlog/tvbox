@@ -1009,17 +1009,13 @@
     },
     {
       "key": "eporner/嗷",
-      "name": "🔍Eporner[py]",
-      "type": 3,
-      "api": "https://raw.githubusercontent.com/ericvlog/tvbox/main/resources/tv/py/eporner.py",
+      "name": "🔍Eporner[网关直连]",
+      "type": 1,
+      "api": "http://10.67.42.88:8088/api.php/provide/vod/",
       "searchable": 1,
       "quickSearch": 1,
       "filterable": 0,
-      "changeable": 0,
-      "style": {
-        "type": "rect",
-        "ratio": 1.6
-      }
+      "changeable": 0
     },
     {
       "key": "🔞 Beeg.py",
