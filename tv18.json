@@ -75,7 +75,7 @@
       "key": "erome-lan",
       "name": "EroMe[网关]",
       "type": 1,
-      "api": "http://10.12.120.88:8082/api.php/provide/vod/",
+      "api": "http://10.67.42.88:8082/api.php/provide/vod/",
       "searchable": 1,
       "quickSearch": 1
     },
