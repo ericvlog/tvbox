@@ -59,7 +59,7 @@
       "key": "spankbang-lan",
       "name": "SpankBang[网关]",
       "type": 1,
-      "api": "http://192.168.1.12:8080/api.php/provide/vod/",
+      "api": "http://10.67.42.88:8080/api.php/provide/vod/",
       "searchable": 1,
       "quickSearch": 1
     },
