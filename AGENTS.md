@@ -50,7 +50,7 @@
 | 用途 | 地址 |
 |---|---|
 | **自托管 · 推荐** | `https://gh-proxy.org/https://raw.githubusercontent.com/ericvlog/tvbox/main/tv18-standalone.json` |
-| **自托管 · 锁版本** | `https://cdn.jsdelivr.net/gh/ericvlog/tvbox@main/tv18-standalone.json` |
+| **自托管 · 锁版本** | `https://cdn.jsdelivr.net/gh/ericvlog/tvbox@main/tv18-standalone.json`（⚠️ 2026-12-28 实测：jsDelivr 回 Cloudflare 403 质询页；此前还曾回旧缓存 IP `10.67.42.88` 且无 8088。盒子用它会连不上网关，改用 raw / gh-proxy 地址） |
 | 上游版（跟 `tvbw/18-` 更新） | `https://gh-proxy.org/https://raw.githubusercontent.com/ericvlog/tvbox/main/tv18.json` |
 
 **两者取舍**：自托管版扛得住上游删库，但**上游修 bug 你拿不到**，要手动同步；
@@ -204,24 +204,26 @@ et::ERR_ABORTED\、零事件，看起来像被反调试封了。
 
 ## 当前端口与源
 
-8080 spankbang / 8081 sexkbj / 8082 erome / **8083 cinejoy(v2)** / 8084 heroero / 8085 fullx-py / 8086 krx18 / **8087 xhamster（网关 v1.5，CMS 门面 type 1）** / **8088 eporner（网关 v1.0，登录态 CMS 门面 type 1）**；
+8080 spankbang / 8081 sexkbj / 8082 erome / **8083 cinejoy(v2)** / 8084 heroero / 8085 fullx-py / 8086 krx18 / **8087 xhamster（网关 v1.5，CMS 门面 type 1）** / **8088 eporner（网关 v1.1，登录态 CMS 门面 type 1）**；
 配置 374 源，前五条：spankbang-lan, sexkbj-lan, erome-lan, heroero-py, cinejoy-lan。
 cinejoy 的播放地址缓存写在 \	box-gateway\cinejoy_play.json\（抓一次永久有效，失效自动重抓）。
 
-**当前网关内网 IP（2026-12-27 实测）：`10.67.42.88`**（Wi-Fi，热点 DHCP 会变；`node tools\update-gateway-ip.mjs --push` 自动同步 9 个网关引用到两份配置）。
+**当前网关内网 IP（2026-12-28 15:29 实测）：`10.67.42.88`**（Wi-Fi；盒子当时不在线。DHCP 会变；`node tools\update-gateway-ip.mjs --push` 自动同步 8 个网关引用到两份配置；8084 heroero 网关仍在跑但配置不引用）。
+**别用 jsDelivr 订阅地址**：2026-12-28 实测 `cdn.jsdelivr.net/gh/ericvlog/tvbox@main/tv18-standalone.json` 返回 Cloudflare 403 质询页（此前还曾回旧缓存 IP `10.67.42.88` 且无 8088），盒子会因此连不上网关；raw / gh-proxy 两份实测都已是 `192.168.1.12` 且含 8088。真机验证：盒子 `toybox nc` 直连 `192.168.1.12:8080-8088` 全部 HTTP 200，gateway.log 里能看到来自 `192.168.1.16` 的请求。
 9 个网关（8080–8088）由 `C:\Users\plsharevme\tvbox-gateway\start-all-hidden.vbs` 一次性拉起，约 50 秒全部就绪；`update-gateway-ip.mjs` 只认「该端口返回 `site` 正确」的地址，网关没起时会跳过（exit 1）但已应答的仍会改并 push。
 erome 网关（8082 v1.2）要求登录态：若 feed/liked/saved 空、导航只有 login → 在网关专用 Chrome（CDP 9338）`Page.navigate` 到 `https://www.erome.com/login/google` 借用 profile 里已存的 Google 账号自动恢复，然后 `Network.getAllCookies` 备份到 `C:\Users\plsharevme\tvbox-gateway\erome_cookie.txt`（只做保险，主路径仍是网关 profile）。实测 feed 35 条 / detail 0.4–3.9s / 11 集。
 
 Eporner（8088，`tools/gateway/eporner_gateway.py` ↔ 部署目录 `C:\Users\plsharevme\tvbox-gateway\eporner_gateway.py`，由 `start-eporner.cmd` 守护）：
-- 原 py 源 `eporner/嗷`（type 3，`resources/tv/py/eporner.py`）已改为 `type:1` 网关直连，`name` 改成 `🔍Eporner[网关直连]`，`api = http://<本机IP>:8088/api.php/provide/vod/`（`style` 字段已去掉）；
+- 原 py 源 `eporner/嗷`（type 3，`resources/tv/py/eporner.py`）已改为 `type:1` 网关直连，`name` 改成 `🔍Eporner[网关直连]`，`api = http://<本机IP>:8088/api.php/provide/vod/`，并带 `"style":{"type":"rect","ratio":1.6}`（竖海报网格，v1.1 起加回）；
   `update-gateway-ip.mjs` 的 TARGETS 里是 `{key:'eporner-lan', keys:['eporner/嗷'], port:8088, site:'eporner-gateway'}`。
 - 登录态复用专用 Chrome profile `%TEMP%\eporner-login-profile`（CDP 9339，`--host-resolver-rules=MAP www.eporner.com 94.75.220.5`），页面已登录 `plsharevme`；cookie 只在 profile 里，不进代码/仓库。
-- 门面接口：`/`（ver v1.0）、`/api.php/provide/vod/`（ac=list 分类 / ac=list&t=<tid>&pg= / ac=videolist&wd= 搜索 / ac=detail&ids= 详情）、`/play/<name>.mp4?u=`（透传 Range，实测 206）、`/img?u=`（封面缓存）。
-- 分类只有三项：`watch-later` 稍后观看（默认首页，无参即它，41 条）、`favourite-videos` 收藏视频（2 条）、`favourite-playlists` 收藏播放列表（`type_flag:"1"` 文件夹，17 个）。
+- 门面接口：`/`（ver v1.1）、`/api.php/provide/vod/`（ac=list 分类 / ac=list&t=<tid>&pg= / ac=videolist&wd= 搜索 / ac=detail&ids= 详情）、`/play/<name>.mp4?u=`（透传 Range，实测 206）、`/img?u=`（封面缓存）。
+- 分类只有三项：`watch-later` 稍后观看（默认首页，无参即它，41 条）、`favourite-videos` 收藏视频（2 条）、`favourite-playlists` 收藏播放列表（**普通 tab，不带 `type_flag`**，目录靠行内 `vod_tag:"folder"`，17 个）。
+  `filters` 只给 `favourite-playlists` 下发一个 `sort` 下拉（`init:"newest"`）：最新添加 `newest` / 最早添加 `oldest` / 最多浏览 `views`（上游 `?sort=oldest|views`，默认 newest 不带参数）；客户端回 `f={"sort":"views"}`，非法值回落 newest。
   列表项 `vod_id` 是绝对视频 URL，`vod_pic` 走本网关 `/img?u=`，`vod_remarks` 形如 `15:26 · 1080p · jackftw`。
-- 播放列表文件夹行：`vod_id="pl:/profile/<owner>/playlist/<code>/<slug>/"`、`vod_tag:"folder"`、`vod_remarks:"544 部"`；点进去客户端发 `ac=detail&t=<该 vod_id>&pg=N`，网关拼 `/profile/<owner>/playlist/<code>/<slug>/<pg>/` 抓视频卡（实测 p1 40 条 0.69s、p2 42 条 0.65s、零重复；另有 Movies 42/42、Hot-Wife 42/42）。
-- 详情 `ac=detail&ids=<视频URL>` 0.8–1.7s，`vod_play_from` 多档（`Eporner-1080p@60fps HD$$$...-240p`），`vod_play_url` 每档 `正片$http://<host>/play/<fid>-<res>.mp4?u=<encoded CDN>`；`vod_content` 尾标 `[Eporner网关 v1.0]`。
-- 版本号看 `GET http://127.0.0.1:8088/` 的 `ver`（当前 v1.0）；自检 `python tools/gateway/selftest_eporner.py http://127.0.0.1:8088`，当前 ALL PASS（首页 41 条 / p2 42 条 / 收藏视频 2 条 / 播放列表 17 个 / 搜索 42 条 / 详情 5 档 / Range 206 1024 字节 / 封面 19867 字节）。
+- 播放列表文件夹行：`vod_id="pl:/profile/<owner>/playlist/<code>/<slug>/"`、`vod_tag:"folder"`、`vod_pic:"<host>/img?u=…"`（封面图，不能漏）、`vod_remarks:"544 部"`；点进去客户端发 `ac=detail&t=<该 vod_id>&pg=N`，网关拼 `/profile/<owner>/playlist/<code>/<slug>/<pg>/` 抓视频卡（实测 newest p1 40 条 0.95s、p2 42 条 0.60s、零重复；oldest 37/38、views 32/39 也零重复；`pg<=1` 不拼页码段，`sort=oldest|views` 追加 `?sort=`，`..` 或路径不含 `/playlist/` 返回空）。
+- 详情 `ac=detail&ids=<视频URL>` 0.8–1.7s，`vod_play_from` 多档（`Eporner-1080p@60fps HD$$$...-240p`），`vod_play_url` 每档 `正片$http://<host>/play/<fid>-<res>.mp4?u=<encoded CDN>`；`vod_content` 尾标 `[Eporner网关 v1.1]`。
+- 版本号看 `GET http://127.0.0.1:8088/` 的 `ver`（当前 v1.1）；自检 `python tools/gateway/selftest_eporner.py http://127.0.0.1:8088`，当前 ALL PASS（首页 41 条 0.79s / p2 42 条零重复 / 收藏视频 2 条 0.40s / 播放列表 17 个 0.52s / newest 40+42、oldest 37+38、views 32+39 均零重复 / newest=默认、非法 sort 回退 / 搜索 42 条 / 详情 5 档 1.06s / Range 206 1024 字节 2.14s / 封面 19867 字节）。
 - 坑：detail 的 JS 里带 `%` 字符，别用 Python `%` 格式化拼 JS，改成 `__VIDEO_URL__` 占位符 + `.replace(json.dumps(url))`，否则报 `not enough arguments for format string`。
 
 xHamster（8087，`tools/gateway/xhamster_gateway.py` ↔ 部署目录 `C:\Users\plsharevme\tvbox-gateway\xhamster_gateway.py`，由 `start-xhamster.cmd` 守护）：
@@ -234,3 +236,21 @@ xHamster（8087，`tools/gateway/xhamster_gateway.py` ↔ 部署目录 `C:\Users
   `channels`/`pornstars` 仍是 `type_flag:"1"` 文件夹 tab。视频详情 master m3u8 已从 AV1 强制换成 H.264。
 - 版本号看 `GET http://127.0.0.1:8087/` 的 `ver`，当前 1.5（详情 `vod_content` 尾标同版本）；自检 `python tools/gateway/selftest_xhamster.py http://127.0.0.1:8087`，当前 ALL PASS。
 - 2026-12-22 已实测：13 组筛选条全出视频、翻页零重复、详情/播放/Range/封面均通；盒子侧 adb（10.187.72.1:5555）当次不在线，真机 logcat 未取到。
+
+## 桌面启动自动检测 TVBox（2026-12-28 新增）
+
+桌面快捷方式「TVBox 网关」→ `C:\Users\plsharevme\tvbox-gateway\tvbox-gateway.cmd`（默认 auto 模式）。
+启动 / 重启 / 保持运行后都会自动跑一次 `tvbox-detect.ps1 -Gui`，**弹出一个置顶的「TVBox 连接检测」窗口**（WinForms，约 6-10 秒出结果，看完手动关即可，不再在控制台打印 8 秒后自动关窗）；点 launcher 对话框的「取消」也一样只弹报告、不改任何网关进程。输出四节报告：
+1. 本机 127.0.0.1:8080-8088 TCP + GET / JSON `site` 校验（9/9）；
+2. ADB 找盒子（已连设备 → `tvbox-box.txt` 缓存 → 同网段邻居 :5555 自动 `adb connect`；`-BoxIp` 可指定），读型号 / FongMi 版本 / 运行状态 / 盒子 IP / 订阅 `config_*`；
+3. 电脑侧拉订阅 URL：HTTP 码、配置里的 LAN IP 是否等于本机 IP、本机实际被引用的端口是否齐全（按 `tv18.json` 里实际出现的端口算，不要求 8084）；
+4. 在盒子里用 `toybox nc -w 2 -W 2` 对 PC IP 的 8080-8088 逐个发 `GET /`，数 HTTP 200 个数（9/9）。
+末行【结论】给 ok / warn / err；完整结果末尾存 `last-detect.log`（GUI 模式也会落盘）。
+
+用法：`tvbox-gateway.cmd detect`（纯控制台，跑完退出；`detect <盒子IP>` 指定盒子）、`-Gui`（WinForms 窗口「TVBox 连接检测」，可重新检测 / 复制 / 关闭）、菜单 [8] 打开 GUI 报告。
+实测（2026-12-28 10:44，当时热点 IP 192.168.1.12）：本机网关 9/9 正常；ADB 192.168.1.16:5555 X96_X10Pro FongMi 5.6.4 运行中；订阅 config_0 = raw tv18.json（HTTP 200，端口 8080/81/82/83/85/86/87/88）；盒子→网关 9/9 全 200。
+坑：Windows PowerShell 5.1 读无 BOM 的 UTF-8 中文脚本会按 GBK 解码直接语法错误（`Unexpected token ':')[0]`）→ `tvbox-detect.ps1` 必须保存为 UTF-8 带 BOM；`tvbox-gateway.cmd` 保持无 BOM + CRLF。
+
+2026-12-28 15:29 改版：双击桌面图标直接打开置顶「TVBox 连接检测」窗口（无 launcher 对话框），窗口内按钮：启动全部/重启全部/关闭全部进程/保持运行/同步IP/打开日志目录/关闭网关Chrome + 重新检测/复制结果/关闭。修了两个 bug：① `Start-Process -PassThru` 后先 `[void]$p.Handle` 否则 PS 5.1 退出后 `ExitCode` 为 $null，GUI 把同步成功误报成 `[!] IP 同步失败（exit ）`；② `update-gateway-ip.mjs` 去掉已不存在的 `heroero-lan` 目标（8084 网关仍跑但不被配置引用），无改动分支不再落入 `gitPush([])` 而误报 `push 失败`。实测 GUI 同步后显示 `[OK] 网关 IP 已同步 · [=] 配置无需改动。`，本机 9/9 正常，ADB 当次无设备。
+
+当前 IP：`10.67.42.88`（Wi-Fi，2026-12-28 15:29 实测），8 个网关引用已全部同步为该 IP；`node tools\update-gateway-ip.mjs --push` 输出全 already、exit 0。

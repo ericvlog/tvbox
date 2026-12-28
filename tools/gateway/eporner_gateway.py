@@ -16,9 +16,12 @@ profile=%TEMP%\\eporner-login-profile）上，在页面内同源 fetch 那些页
   分类：
       watch-later           稍后观看（个人主页，42 条/页）
       favourite-videos      收藏视频
-      favourite-playlists   收藏播放列表（folder tab，type_flag=1）
-      pl:<path>             某个播放列表内的视频（点击 folder 行后由客户端带回来）
-  /play/<name>.mp4?u=       CDN 播放代理（Range）
+      favourite-playlists   收藏播放列表（海报卡 + vod_tag=folder 行；**不要**给 tab 加 type_flag=1）
+      pl:<path>             某个播放列表内的视频（点击 folder 行后由客户端带回来；
+                            支持筛选 f={"sort":"newest|oldest|views"} → 上游 ?sort=）
+  筛选条（filters，key=tab type_id）：只有 favourite-playlists 带 sort（newest/oldest/views），
+  内页 pl:<path> 由 FongMi 从父 tab 继承筛选条。
+   /play/<name>.mp4?u=       CDN 播放代理（Range）
   /img?u=                  封面代理
 """
 import argparse
@@ -37,7 +40,7 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VER = "v1.0"
+VER = "v1.1"
 SITE = "https://www.eporner.com"
 PROFILE = os.path.join(tempfile.gettempdir(), "eporner-login-profile")
 CDP_PORT = 9339
@@ -56,12 +59,19 @@ IMG_LOCK = threading.Lock()
 CACHE_TTL = 90          # 列表页缓存秒数（稍后观看会变，别太长）
 DETAIL_TTL = 900        # 详情缓存上限（实际按 CDN token 过期时间再收窄）
 
-# 分类：folder tab 必须是 type_flag=1（FongMi 会发 ac=detail&t=<tid>&pg=1）
+# 分类：目录/子目录一律「普通 tab + 行内 vod_tag=folder」—— 不要写 type_flag=1。
+# FongMi 的 Class.isFolder() 就是 type_flag=="1"：带了会让整个 tab 强制 Style.list()，且
+# FolderFragment.openFolder 把 isFolder 传给子页 → 进到目录里面也永远是 list。
+# 不写 type_flag、只让行带 vod_tag:"folder"，父页与子页都走站点 style（config 里的 rect 海报）。
 CATS = [
     ("watch-later", "稍后观看", ""),
     ("favourite-videos", "收藏视频", ""),
-    ("favourite-playlists", "收藏播放列表", "1"),
+    ("favourite-playlists", "收藏播放列表", ""),
 ]
+
+# 排序选项（收藏播放列表内页上游 nav.pf-sort 实测支持三种；值 = 上游 ?sort= 参数，newest 是默认不带参）
+SORT_OPTS = [("newest", "最新添加"), ("oldest", "最早添加"), ("views", "最多浏览")]
+SORT_VALUES = {v for v, _ in SORT_OPTS}
 
 
 def log(*parts):
@@ -642,6 +652,14 @@ def facade_classes():
     return out
 
 
+def facade_filters(classes=None):
+    """TVBox 筛选条（type 1 站点）：客户端选完以 f={"sort":"views"} 带回来（见 FongMi SiteApi.categoryContent）。
+    只有收藏播放列表内页上游有排序（Newest added / Oldest added / Most viewed）；收藏页本身上游不支持排序，
+    筛选条挂在该 tab 下是为了让客户端把 sort 默认值/选项继承给子页 pl:<path>（FongMi TypeFragment.getFilter）。"""
+    sort_v = [{"n": n, "v": v} for v, n in SORT_OPTS]
+    return {"favourite-playlists": [{"key": "sort", "name": "排序", "init": "newest", "value": sort_v}]}
+
+
 def _list_path(kind, pg):
     if kind == "favourite-videos":
         base = "/profile/%s/favourite-videos/" % ME
@@ -654,12 +672,14 @@ def _list_path(kind, pg):
     return base
 
 
-def facade_category(tid, pg, host):
+def facade_category(tid, pg, host, sort=""):
     tid = (tid or "").strip()
     try:
         pg = max(1, int(pg or 1))
     except Exception:
         pg = 1
+    if sort not in SORT_VALUES:
+        sort = ""
     if tid == "favourite-playlists":
         raw = BROWSER.playlist_rows(_list_path("favourite-playlists", pg))
         rows = [r for r in (to_playlist_row(x, host) for x in raw) if r]
@@ -670,7 +690,12 @@ def facade_category(tid, pg, host):
             path = "/" + path
         if not path.endswith("/"):
             path += "/"
-        raw = BROWSER.list_rows(path if pg <= 1 else path + "%d/" % pg)
+        if ".." in path or "/playlist/" not in path:
+            return [], 1
+        url = path if pg <= 1 else path + "%d/" % pg
+        if sort in ("oldest", "views"):
+            url += "?sort=" + sort
+        raw = BROWSER.list_rows(url)
         rows = [r for r in (to_video_row(x, host) for x in raw) if r]
         return rows, 999
     if tid == "favourite-videos":
@@ -865,13 +890,33 @@ class Handler(BaseHTTPRequestHandler):
         pg_raw = one("pg", "1")
         wd = one("wd")
         ids = one("ids")
+        # TVBox 筛选条：客户端把选中的筛选键值 JSON 放在 f=（type 1 站点；见 FongMi SiteApi）。
+        # 例：f={"sort":"views"} → 播放列表内页拼 ?sort=views
+        _fobj = {}
+        _fraw = (one("f") or "").strip()
+        if _fraw:
+            try:
+                _parsed = json.loads(_fraw)
+                if isinstance(_parsed, dict):
+                    _fobj = _parsed
+            except Exception:
+                _fobj = {}
+
+        def pick_sort():
+            v = _fobj.get("sort")
+            if isinstance(v, dict):
+                v = v.get("v") or v.get("value")
+            if not isinstance(v, str):
+                v = one("sort")
+            v = (v or "").strip()
+            return v if v in SORT_VALUES else ""
 
         def pack(rows, page, last, classes, code=1, msg="数据列表"):
             out = {"code": code, "msg": msg, "page": page, "pagecount": max(1, last),
                    "limit": len(rows), "total": max(len(rows), last * 20), "list": rows}
             if classes is not None:
                 out["class"] = classes
-                out["filters"] = {}
+                out["filters"] = facade_filters(classes)
             return out
 
         try:
@@ -892,7 +937,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(pack(rows, _safe_int(pg_raw), last, classes), head)
             if not tid:
                 tid = "watch-later"
-            rows, last = facade_category(tid, pg_raw, host)
+            rows, last = facade_category(tid, pg_raw, host, sort=pick_sort())
             return self._json(pack(rows, _safe_int(pg_raw), last, classes), head)
         except Exception as e:
             log("[cms] fail %s: %s" % (self.path[:140], e))

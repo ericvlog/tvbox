@@ -3,7 +3,8 @@
 
 用法: python selftest_eporner.py [http://127.0.0.1:8088]
 按 FongMi SiteApi 对 type 1 站点的真实请求顺序敲一遍：
-  首页(无参) -> 稍后观看 / 收藏视频 -> 收藏播放列表(文件夹) -> 进播放列表翻页
+  首页(无参) -> 稍后观看 / 收藏视频 -> 收藏播放列表(海报卡 + folder 行, tab 不带 type_flag)
+  -> filters 排序条 (f={"sort":...}) -> 进播放列表三种排序翻页
   -> 搜索 -> 详情(多清晰度) -> /play Range 206 -> 封面 /img
 """
 import json
@@ -50,12 +51,18 @@ print("== 1. 首页 (无参) -> 稍后观看")
 home, dt = get_json()
 classes = home.get("class") or []
 ids = [c.get("type_id") for c in classes]
+filters = home.get("filters") or {}
 print("  classes=%d list=%d dt=%.2fs" % (len(classes), len(home.get("list") or []), dt))
 print("  class:", " | ".join("%s%s" % (c["type_name"], "(F)" if c.get("type_flag") == "1" else "") for c in classes))
 check("class 三项且 type_id 唯一", len(classes) == 3 and len(set(ids)) == 3 and all(isinstance(i, str) and i for i in ids))
 check("class type_name 非空", all(c.get("type_name") for c in classes))
-check("只有 favourite-playlists 是文件夹 (type_flag=1)",
-      [c["type_id"] for c in classes if c.get("type_flag") == "1"] == ["favourite-playlists"])
+check("没有 tab 带 type_flag=1 (目录用行内 vod_tag=folder, 不用 folder tab)",
+      [c["type_id"] for c in classes if c.get("type_flag") == "1"] == [])
+fv = filters.get("favourite-playlists") or []
+sort_vals = [v.get("v") for f in fv if f.get("key") == "sort" for v in (f.get("value") or [])]
+check("filters 只给 favourite-playlists 带 sort(newest/oldest/views)",
+      list(filters.keys()) == ["favourite-playlists"] and sort_vals == ["newest", "oldest", "views"],
+      json.dumps(filters, ensure_ascii=False)[:120])
 lst = home.get("list") or []
 check("首页 list 非空", len(lst) >= 10, "%d 条" % len(lst))
 check("list 项字段完整 (vod_id/vod_name/vod_pic/vod_remarks)", all(x.get("vod_id") and x.get("vod_name") and x.get("vod_pic") and x.get("vod_remarks") for x in lst))
@@ -82,17 +89,39 @@ pl, dt = get_json({"ac": "list", "t": "favourite-playlists", "pg": "1"})
 folders = pl.get("list") or []
 check("favourite-playlists 出文件夹", len(folders) >= 1 and all(x.get("vod_tag") == "folder" and x["vod_id"].startswith("pl:/") for x in folders),
       "%.2fs %d 个" % (dt, len(folders)))
+check("收藏播放列表每行都有封面海报 (/img)", all(x.get("vod_pic", "").startswith(BASE + "/img") for x in folders))
 for f in folders[:3]:
     print("   ", f["vod_id"][:70], "|", f["vod_name"][:30], "|", f["vod_remarks"])
 if folders:
     fid = folders[0]["vod_id"]
     sub1, dt1 = get_json({"ac": "detail", "t": fid, "pg": "1"})
-    sub2, dt2 = get_json({"ac": "detail", "t": fid, "pg": "2"})
+    sub2, dt2 = get_json({"ac": "detail", "t": fid, "pg": "2", "f": json.dumps({"sort": "newest"})})
     r1 = [x for x in (sub1.get("list") or []) if x["vod_id"].startswith("http")]
     r2 = [x for x in (sub2.get("list") or []) if x["vod_id"].startswith("http")]
     check("进播放列表 %s 出视频" % folders[0]["vod_name"][:24], len(r1) >= 10, "%.2fs %d 条" % (dt1, len(r1)))
     check("播放列表 p2 与 p1 不重复", len(r2) >= 10 and not ({x["vod_id"] for x in r2} & {x["vod_id"] for x in r1}),
           "%.2fs %d 条" % (dt2, len(r2)))
+    # 三种排序：f={"sort":...} 由 FongMi 带回来；newest 是默认（与无 f 一致）
+    first_of = {}
+    for sv in ("newest", "oldest", "views"):
+        j, dtS = get_json({"ac": "detail", "t": fid, "pg": "1", "f": json.dumps({"sort": sv})})
+        rows_s = [x for x in (j.get("list") or []) if x["vod_id"].startswith("http")]
+        first_of[sv] = rows_s[0]["vod_id"] if rows_s else ""
+        check("播放列表 sort=%s 出视频" % sv, len(rows_s) >= 10, "%.2fs %d 条" % (dtS, len(rows_s)))
+    check("newest 与默认顺序一致", first_of["newest"] == r1[0]["vod_id"] if r1 else False)
+    check("oldest / views 与 newest 首条不同",
+          len({first_of.get("newest"), first_of.get("oldest"), first_of.get("views")}) == 3)
+    # oldest / views 翻页不重复
+    for sv in ("oldest", "views"):
+        a, _ = get_json({"ac": "detail", "t": fid, "pg": "1", "f": json.dumps({"sort": sv})})
+        b, _ = get_json({"ac": "detail", "t": fid, "pg": "2", "f": json.dumps({"sort": sv})})
+        ia = {x["vod_id"] for x in (a.get("list") or [])}
+        ib = {x["vod_id"] for x in (b.get("list") or [])}
+        check("sort=%s p2 有内容且与 p1 不重复" % sv, len(ib) >= 10 and not (ia & ib), "%d/%d" % (len(ia), len(ib)))
+    # 非法 sort 回退默认
+    jb, _ = get_json({"ac": "detail", "t": fid, "pg": "1", "f": json.dumps({"sort": "bogus"})})
+    rb = [x for x in (jb.get("list") or []) if x["vod_id"].startswith("http")]
+    check("非法 sort 回退 newest", bool(rb) and rb[0]["vod_id"] == first_of["newest"])
     if r1:
         print("  pl[0]:", r1[0]["vod_name"][:50], "|", r1[0]["vod_remarks"])
 

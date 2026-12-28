@@ -1015,7 +1015,11 @@
       "searchable": 1,
       "quickSearch": 1,
       "filterable": 0,
-      "changeable": 0
+      "changeable": 0,
+      "style": {
+        "type": "rect",
+        "ratio": 1.6
+      }
     },
     {
       "key": "🔞 Beeg.py",
