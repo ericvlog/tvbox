@@ -53,6 +53,23 @@ const PUSH = flag('--push');
 const SET = value('--set', null);
 const ONLY = value('--only', null);
 const root = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\//, '')), '..');
+const BOX_FILE = process.env.TVBOX_BOX_FILE || 'C:\\Users\\plsharevme\\tvbox-gateway\\tvbox-box.txt';
+
+function lastBoxIp() {
+  try {
+    const t = fs.readFileSync(BOX_FILE, 'utf8').trim();
+    const m = t.match(/\b(\d{1,3}(?:\.\d{1,3}){3})\b/);
+    return m ? m[1] : null;
+  } catch {
+    return null;
+  }
+}
+
+function sameSubnet(a, b) {
+  const pa = a.split('.');
+  const pb = b.split('.');
+  return pa.length === 4 && pb.length === 4 && pa[0] === pb[0] && pa[1] === pb[1] && pa[2] === pb[2];
+}
 
 function candidates() {
   const out = [];
@@ -90,8 +107,18 @@ async function findIp(t) {
     console.error('[!] 没有任何非回环 IPv4 地址');
     return null;
   }
-  for (const { ip } of list) {
-    if (await probe(ip, t.port, t.site)) return ip;
+  const box = lastBoxIp();
+  const ordered = box
+    ? [...list.filter((c) => sameSubnet(c.ip, box)), ...list.filter((c) => !sameSubnet(c.ip, box))]
+    : list;
+  if (box) console.log(`[*] 盒子 IP ${box}（优先选同网段网卡）`);
+  for (const { ip, iface } of ordered) {
+    if (await probe(ip, t.port, t.site)) {
+      if (box && !sameSubnet(ip, box)) {
+        console.warn(`[!] ${t.key}: 选中的 ${ip}(${iface}) 与盒子 ${box} 不同网段，盒子可能打不开网关源`);
+      }
+      return ip;
+    }
   }
   console.error(`[!] ${t.key}: 没有地址能在 ${t.port} 上应答。先启动网关，并确认防火墙放行 ${t.port}。`);
   return null;

@@ -241,6 +241,7 @@ function Invoke-Detection {
     $R.subName = ''
     $R.subMatchIp = ''
     $R.subMismatch = $false
+    $R.subForeign = $false
     $R.subMissingPorts = @()
     if ($R.box -and $R.box.configs.Count -gt 0) {
         $pick = $R.box.configs | Where-Object { $_.url -match '^https?://' -and $_.url -notmatch '\.(png|jpe?g|gif|webp|bmp)(\?|$)' } | Select-Object -First 1
@@ -352,6 +353,11 @@ function Get-Report($R) {
             if ($s.code -eq 200 -and $s.ips.Count -gt 0) {
                 if (-not $R.subMismatch) {
                     [void]$L.Add((New-Line 'ok' ('  [OK]   HTTP 200，配置含本机地址 {0}' -f $R.subMatchIp)))
+                    if ($R.boxGwIp -and $R.subMatchIp -ne $R.boxGwIp) {
+                        $subIssue = $true
+                        [void]$L.Add((New-Line 'warn' ('  [WARN] 订阅网关地址是 {0}，但盒子实测能通的电脑地址是 {1}（不同网段）→ 盒子里的网关源会打不开' -f $R.subMatchIp, $R.boxGwIp)))
+                        [void]$L.Add((New-Line 'dim' '  → 点「同步IP」或 node tools\update-gateway-ip.mjs --push 改成盒子网段地址，再在盒子刷新订阅'))
+                    }
                     if ($R.subMissingPorts.Count -gt 0) {
                         [void]$L.Add((New-Line 'warn' ('  [WARN] 订阅里缺少端口：{0}' -f ($R.subMissingPorts -join ' '))))
                         $subIssue = $true
@@ -359,9 +365,23 @@ function Get-Report($R) {
                         [void]$L.Add((New-Line 'dim' ('  订阅内网关地址：{0}' -f (($s.ips | Select-Object -First 12) -join '  '))))
                     }
                 } else {
-                    $subIssue = $true
-                    [void]$L.Add((New-Line 'err' ('  [FAIL] HTTP 200，但配置指向 {0}，与本机 {1} 不一致' -f (($s.ips | Select-Object -First 6) -join ' '), (@($R.pcIps | ForEach-Object { $_.ip }) -join '/'))))
-                    [void]$L.Add((New-Line 'dim' '  → 需要同步网关 IP：菜单 [4]，或 node tools\update-gateway-ip.mjs --push'))
+                    # 订阅本身不是本套 tv18 配置（如第三方 clun/fun.json）：只有本机用户真实装了网关才有问题。
+                    # 依据：订阅里带了本仓库私有网段 8080-8088 网关引用（exclude 8084）才算「我们的配置」，
+                    # 否则只是用户在盒子里用了别的订阅，不应让整体结论变 warn。
+                    $ours = $false
+                    foreach ($ipp in $s.ips) {
+                        $h = ($ipp -split ':')[0]; $pt = [int](($ipp -split ':')[1])
+                        if ($pt -ge 8080 -and $pt -le 8088 -and $h -notmatch '^127\.') { $ours = $true }
+                    }
+                    if ($ours) {
+                        $subIssue = $true
+                        [void]$L.Add((New-Line 'err' ('  [FAIL] HTTP 200，但配置指向 {0}，与本机 {1} 不一致' -f (($s.ips | Select-Object -First 6) -join ' '), (@($R.pcIps | ForEach-Object { $_.ip }) -join '/'))))
+                        [void]$L.Add((New-Line 'dim' '  → 需要同步网关 IP：菜单 [4]，或 node tools\update-gateway-ip.mjs --push'))
+                    } else {
+                        $R.subForeign = $true
+                        [void]$L.Add((New-Line 'warn' ('  [WARN] 盒子当前订阅不是本套 tv18 网关配置（{0}），里面没有本机网关源' -f $R.subUrl)))
+                        [void]$L.Add((New-Line 'dim' '  → 要用网关源，请盒子换回 raw/gh-proxy 的 tv18.json（先删旧配置→清缓存→重贴）'))
+                    }
                 }
             } elseif ($s.code -eq 403) {
                 $subIssue = $true
@@ -413,6 +433,8 @@ function Get-Report($R) {
         $v = 'err'; $t = ('盒子只能连上 {0}/9 个网关。请检查 PC 防火墙是否放行 8080-8088，以及电脑 IP 是否变了（菜单 [4] 同步）。' -f $R.boxGwOkCount)
     } elseif ($subIssue) {
         $v = 'warn'; $t = '盒子到网关 9/9 可通，但订阅通道有问题（见【3】），App 重新拉配置后才会用新地址。'
+    } elseif ($R.subForeign) {
+        $v = 'warn'; $t = '盒子到网关 9/9 可通，但盒子当前订阅是第三方的、不含本机网关源（见【3】）；要用网关源请换回 tv18.json。'
     } else {
         $v = 'ok'; $t = 'TVBox 可以正常连上全部 9 个网关，链路正常。'
     }
