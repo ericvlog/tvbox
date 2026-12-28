@@ -27,7 +27,8 @@ const TARGETS = [
   { key: 'spankbang-lan', port: 8080, site: 'spankbang-gateway' },
   { key: 'sexkbj-lan', port: 8081, site: 'sexkbj-gateway' },
   { key: 'erome-lan', port: 8082, site: 'erome-gateway' },
-  { key: 'heroero-lan', port: 8084, site: 'heroero-gateway' },
+  // heroero: 2026-11-30 (aa76613) 起配置里没有 heroero-lan 了——HeroEro 改成 py 源 heroero-py（api 直指 raw github），
+  // 8084 网关仍在跑（检测/启动脚本的 9 端口里保留），但它不再被任何配置引用，所以这里不再是同步目标。
   { key: 'cinejoy-lan', port: 8083, site: 'cinejoy-gateway' },
   // py 源不换 api，只把网关前缀塞进 ext（列表仍由 py 自己在盒子里抓）
   { key: 'fullx-py', port: 8085, site: 'fullx-gateway', field: 'ext' },
@@ -142,6 +143,7 @@ function rewrite(t, ip) {
 }
 
 function gitPush(changed, summary) {
+  if (!changed.length) return null;
   const run = (args) => execFileSync('git', args, { cwd: root, stdio: 'pipe' }).toString().trim();
   const dirty = run(['status', '--porcelain', '--', ...new Set(changed)]);
   if (!dirty) {
@@ -178,11 +180,11 @@ for (const t of targets) {
 }
 
 if (!changed.length) {
+  // 之前这里缺 else：done() 后继续落到 gitPush([])，`git status -- --` 变成无 pathspec、
+  // `git add` 无路径抛错，打印假的「push 失败」。必须停在这里。
   console.log(failed ? '[!] 有网关没应答，但配置无需改动。' : '[=] 配置无需改动。');
   done(failed ? 1 : 0);
-}
-
-if (PUSH) {
+} else if (PUSH) {
   try {
     const pushed = gitPush(changed, hosts.join(' '));
     console.log(pushed ? '\n[✓] 已推送。App 里刷新订阅（或删配置重加）即可生效。' : '\n[=] 内容未变，无需推送。');
