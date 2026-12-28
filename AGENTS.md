@@ -208,7 +208,7 @@ et::ERR_ABORTED\、零事件，看起来像被反调试封了。
 配置 374 源，前五条：spankbang-lan, sexkbj-lan, erome-lan, heroero-py, cinejoy-lan。
 cinejoy 的播放地址缓存写在 \	box-gateway\cinejoy_play.json\（抓一次永久有效，失效自动重抓）。
 
-**当前网关内网 IP（2026-12-28 15:29 实测）：`10.67.42.88`**（Wi-Fi；盒子当时不在线。DHCP 会变；`node tools\update-gateway-ip.mjs --push` 自动同步 8 个网关引用到两份配置；8084 heroero 网关仍在跑但配置不引用）。
+**当前网关内网 IP（2026-12-29 02:09 实测）：`192.168.1.12`**（Ethernet，与盒子 192.168.1.16 同网段；Wi-Fi 10.67.42.88 盒子不可达，已被弃用）。DHCP 会变；`node tools\update-gateway-ip.mjs --push` 自动选「与盒子 `tvbox-box.txt` 同网段」的电脑 IP 并同步 8 个网关引用到两份配置（`--set <IP>` 可强制指定）；8084 heroero 网关仍在跑但配置不引用。
 **别用 jsDelivr 订阅地址**：2026-12-28 实测 `cdn.jsdelivr.net/gh/ericvlog/tvbox@main/tv18-standalone.json` 返回 Cloudflare 403 质询页（此前还曾回旧缓存 IP `10.67.42.88` 且无 8088），盒子会因此连不上网关；raw / gh-proxy 两份实测都已是 `192.168.1.12` 且含 8088。真机验证：盒子 `toybox nc` 直连 `192.168.1.12:8080-8088` 全部 HTTP 200，gateway.log 里能看到来自 `192.168.1.16` 的请求。
 9 个网关（8080–8088）由 `C:\Users\plsharevme\tvbox-gateway\start-all-hidden.vbs` 一次性拉起，约 50 秒全部就绪；`update-gateway-ip.mjs` 只认「该端口返回 `site` 正确」的地址，网关没起时会跳过（exit 1）但已应答的仍会改并 push。
 erome 网关（8082 v1.2）要求登录态：若 feed/liked/saved 空、导航只有 login → 在网关专用 Chrome（CDP 9338）`Page.navigate` 到 `https://www.erome.com/login/google` 借用 profile 里已存的 Google 账号自动恢复，然后 `Network.getAllCookies` 备份到 `C:\Users\plsharevme\tvbox-gateway\erome_cookie.txt`（只做保险，主路径仍是网关 profile）。实测 feed 35 条 / detail 0.4–3.9s / 11 集。
@@ -253,4 +253,5 @@ xHamster（8087，`tools/gateway/xhamster_gateway.py` ↔ 部署目录 `C:\Users
 
 2026-12-28 15:29 改版：双击桌面图标直接打开置顶「TVBox 连接检测」窗口（无 launcher 对话框），窗口内按钮：启动全部/重启全部/关闭全部进程/保持运行/同步IP/打开日志目录/关闭网关Chrome + 重新检测/复制结果/关闭。修了两个 bug：① `Start-Process -PassThru` 后先 `[void]$p.Handle` 否则 PS 5.1 退出后 `ExitCode` 为 $null，GUI 把同步成功误报成 `[!] IP 同步失败（exit ）`；② `update-gateway-ip.mjs` 去掉已不存在的 `heroero-lan` 目标（8084 网关仍跑但不被配置引用），无改动分支不再落入 `gitPush([])` 而误报 `push 失败`。实测 GUI 同步后显示 `[OK] 网关 IP 已同步 · [=] 配置无需改动。`，本机 9/9 正常，ADB 当次无设备。
 
-当前 IP：`10.67.42.88`（Wi-Fi，2026-12-28 15:29 实测），8 个网关引用已全部同步为该 IP；`node tools\update-gateway-ip.mjs --push` 输出全 already、exit 0。
+当前 IP：`192.168.1.12`（Ethernet，2026-12-29 02:09 实测，与盒子同网段），8 个网关引用已全部同步为该 IP（commit f73b0da，远端 raw 校验 9 处引用）；`node tools\update-gateway-ip.mjs --push` 输出全 already、exit 0。
+多网卡坑（2026-12-29 已修，commit c004253）：PC 同时有 Wi-Fi `10.67.42.88` 和 Ethernet `192.168.1.12`，网关监听 `0.0.0.0` 两个都能 probe 通，旧逻辑取第一个通的就选了 Wi-Fi → 盒子只有 192.168.1.0/24 路由到不了 10.67.42.88。现在 `update-gateway-ip.mjs` 读 `tvbox-box.txt` 优先同网段 IP 并 warn 不同网段；`tvbox-detect.ps1` 第 3 节也会把「订阅 IP 与盒子实测能通 IP 不同网段」判 warn。另：若盒子当前订阅是第三方（如 `https://clun.top/fun.json`，87 源、无本机网关引用，含 127.0.0.1:10079 的 EPG），检测窗口不再 FAIL，而是 WARN「盒子当前订阅不是本套 tv18 网关配置，里面没有本机网关源」；要用网关源需在盒子换回 raw/gh-proxy 的 tv18.json（先删旧配置→清缓存→重贴）。
