@@ -204,8 +204,8 @@ et::ERR_ABORTED\、零事件，看起来像被反调试封了。
 
 ## 当前端口与源
 
-8080 spankbang / 8081 sexkbj / 8082 erome / **8083 cinejoy(v2)** / 8084 heroero / 8085 fullx-py / 8086 krx18 / **8087 xhamster（网关 v1.5，CMS 门面 type 1）** / **8088 eporner（网关 v1.1，登录态 CMS 门面 type 1）**；
-配置 374 源，前五条：spankbang-lan, sexkbj-lan, erome-lan, heroero-py, cinejoy-lan。
+8080 spankbang / 8081 sexkbj / 8082 erome / **8083 cinejoy(v2)** / 8084 heroero / 8085 fullx-py / 8086 krx18 / **8087 xhamster（网关 v1.5，CMS 门面 type 1）** / **8088 eporner（网关 v1.2，登录态 CMS 门面 type 1）**；
+配置 374 源，第一条是 `eporner/嗷`（🔍Eporner[网关直连]，2027-01-03 起放到 `sites[0]`），其后是 Xhamster/嗷, csp_XYQHiker_xHamster, 91porn/py, 九色-py。
 cinejoy 的播放地址缓存写在 \	box-gateway\cinejoy_play.json\（抓一次永久有效，失效自动重抓）。
 
 **当前网关内网 IP（2026-12-29 02:09 实测）：`192.168.1.12`**（Ethernet，与盒子 192.168.1.16 同网段；Wi-Fi 10.67.42.88 盒子不可达，已被弃用）。DHCP 会变；`node tools\update-gateway-ip.mjs --push` 自动选「与盒子 `tvbox-box.txt` 同网段」的电脑 IP 并同步 8 个网关引用到两份配置（`--set <IP>` 可强制指定）；8084 heroero 网关仍在跑但配置不引用。
@@ -217,13 +217,19 @@ Eporner（8088，`tools/gateway/eporner_gateway.py` ↔ 部署目录 `C:\Users\p
 - 原 py 源 `eporner/嗷`（type 3，`resources/tv/py/eporner.py`）已改为 `type:1` 网关直连，`name` 改成 `🔍Eporner[网关直连]`，`api = http://<本机IP>:8088/api.php/provide/vod/`，并带 `"style":{"type":"rect","ratio":1.6}`（竖海报网格，v1.1 起加回）；
   `update-gateway-ip.mjs` 的 TARGETS 里是 `{key:'eporner-lan', keys:['eporner/嗷'], port:8088, site:'eporner-gateway'}`。
 - 登录态复用专用 Chrome profile `%TEMP%\eporner-login-profile`（CDP 9339，`--host-resolver-rules=MAP www.eporner.com 94.75.220.5`），页面已登录 `plsharevme`；cookie 只在 profile 里，不进代码/仓库。
-- 门面接口：`/`（ver v1.1）、`/api.php/provide/vod/`（ac=list 分类 / ac=list&t=<tid>&pg= / ac=videolist&wd= 搜索 / ac=detail&ids= 详情）、`/play/<name>.mp4?u=`（透传 Range，实测 206）、`/img?u=`（封面缓存）。
-- 分类只有三项：`watch-later` 稍后观看（默认首页，无参即它，41 条）、`favourite-videos` 收藏视频（2 条）、`favourite-playlists` 收藏播放列表（**普通 tab，不带 `type_flag`**，目录靠行内 `vod_tag:"folder"`，17 个）。
-  `filters` 只给 `favourite-playlists` 下发一个 `sort` 下拉（`init:"newest"`）：最新添加 `newest` / 最早添加 `oldest` / 最多浏览 `views`（上游 `?sort=oldest|views`，默认 newest 不带参数）；客户端回 `f={"sort":"views"}`，非法值回落 newest。
+- 门面接口：`/`（ver v1.2）、`/api.php/provide/vod/`（ac=list 分类 / ac=list&t=<tid>&pg=&f=<json> / ac=videolist&wd= 搜索 / ac=detail&ids= 详情）、`/play/<name>.mp4?u=`（透传 Range，实测 206）、`/img?u=`（封面缓存）。
+- 分类 16 项（全部普通 tab，不带 `type_flag`）：3 个账号 tab + 13 个浏览页 tab（v1.2 新增，2027-01-03 实测）：
+  - `watch-later` 稍后观看（默认首页，无参即它，41 条）、`favourite-videos` 收藏视频（2 条）、`favourite-playlists` 收藏播放列表（目录靠行内 `vod_tag:"folder"`，19 个）。
+  - `cat:` 7 个：`cat:indonesia`（`/cat/indonesia/PROD-home/`）、`cat:pinay`、`cat:webcam`、`cat:vintage`（`/cat/vintage/PROD-home/`）、`cat:asian`、`cat:squirt`、`cat:japanese`。
+  - `tag:` 3 个：`tag:asian-homemade`、`tag:chinese-cam-girl`、`tag:chinese`。
+  - `page:` 3 个：`page:best-videos`（`/best-videos/`）、`page:country-top-my`（`/country-top/my/`）、`page:recommendations`（`/recommendations/`）。
+- `filters` 共 11 个键：`favourite-playlists` 带 `sort`（`init:"newest"`：最新添加 `newest` / 最早添加 `oldest` / 最多浏览 `views`，上游 `?sort=oldest|views`）；每个 `cat:`/`tag:` tab 带 `sort`（`init:"recent"`，6 项：`recent` Most recent / `top-weekly` Weekly Top / `top-monthly` Monthly Top / `most-viewed` Most viewed / `top-rated` Top rated / `longest` Longest）；3 个 `page:` tab 不下发排序（上游根页没有排序导航）。客户端回 `f={"sort":"..."}`，非法值回落默认。
+- 上游排序 URL 规律（照抄 xHamster 会错）：分类 `/cat/<slug>[/PROD-home]/SORT-<sort>/<pg>/`（默认 recent 不带段、第 1 页不带页码）；标签没有 `SORT-` 前缀且页码在排序段前面 `/tag/<slug>/<pg>/<sort>/`（p1 是 `/tag/<slug>/<sort>/`，`/tag/x/top-weekly/2/` 会重复 p1，`/tag/x/2/top-weekly/` 才对）；三个根页 `SORT-*`/`top-weekly`/`?sort=` 全被忽略，只有 `/xxx/2/` 纯页码翻页有效。
+- 排序是真实数据：most-viewed 与 top-rated 首条常是同一部头部片、weekly/monthly 也可能重合，自检断言写「至少 3 种不同首条且 recent/top-weekly/longest 互不相同」，翻页上游偶有少量重叠。
   列表项 `vod_id` 是绝对视频 URL，`vod_pic` 走本网关 `/img?u=`，`vod_remarks` 形如 `15:26 · 1080p · jackftw`。
 - 播放列表文件夹行：`vod_id="pl:/profile/<owner>/playlist/<code>/<slug>/"`、`vod_tag:"folder"`、`vod_pic:"<host>/img?u=…"`（封面图，不能漏）、`vod_remarks:"544 部"`；点进去客户端发 `ac=detail&t=<该 vod_id>&pg=N`，网关拼 `/profile/<owner>/playlist/<code>/<slug>/<pg>/` 抓视频卡（实测 newest p1 40 条 0.95s、p2 42 条 0.60s、零重复；oldest 37/38、views 32/39 也零重复；`pg<=1` 不拼页码段，`sort=oldest|views` 追加 `?sort=`，`..` 或路径不含 `/playlist/` 返回空）。
-- 详情 `ac=detail&ids=<视频URL>` 0.8–1.7s，`vod_play_from` 多档（`Eporner-1080p@60fps HD$$$...-240p`），`vod_play_url` 每档 `正片$http://<host>/play/<fid>-<res>.mp4?u=<encoded CDN>`；`vod_content` 尾标 `[Eporner网关 v1.1]`。
-- 版本号看 `GET http://127.0.0.1:8088/` 的 `ver`（当前 v1.1）；自检 `python tools/gateway/selftest_eporner.py http://127.0.0.1:8088`，当前 ALL PASS（首页 41 条 0.79s / p2 42 条零重复 / 收藏视频 2 条 0.40s / 播放列表 17 个 0.52s / newest 40+42、oldest 37+38、views 32+39 均零重复 / newest=默认、非法 sort 回退 / 搜索 42 条 / 详情 5 档 1.06s / Range 206 1024 字节 2.14s / 封面 19867 字节）。
+- 详情 `ac=detail&ids=<视频URL>` 0.8–1.7s，`vod_play_from` 多档（`Eporner-1080p@60fps HD$$$...-240p`），`vod_play_url` 每档 `正片$http://<host>/play/<fid>-<res>.mp4?u=<encoded CDN>`；`vod_content` 尾标 `[Eporner网关 v1.2]`。
+- 版本号看 `GET http://127.0.0.1:8088/` 的 `ver`（当前 v1.2）；自检 `python tools/gateway/selftest_eporner.py http://127.0.0.1:8088`，2027-01-03 实测 **ALL PASS（132 项 PASS）**：首页 16 个 class / 41 条 1.67s / filters 11 键 / 收藏视频 2 条 / 收藏播放列表 19 个 / 13 个浏览页默认全部 ≥20 条 / cat+tag 每档 6 种排序全部出片、非法 sort 回退 recent、top-weekly p2 首条不同 / 3 个 page 纯翻页 p2 不重复 / 搜索 42 条 / 详情 5 档 / Range 206 1024 字节 1.68s / 封面 19867 字节；抽测真实请求 cat:japanese longest 59 条 1.26s、tag:chinese-cam-girl longest 35 条 0.81s、page:best-videos 59 条 0.71s。
 - 坑：detail 的 JS 里带 `%` 字符，别用 Python `%` 格式化拼 JS，改成 `__VIDEO_URL__` 占位符 + `.replace(json.dumps(url))`，否则报 `not enough arguments for format string`。
 
 xHamster（8087，`tools/gateway/xhamster_gateway.py` ↔ 部署目录 `C:\Users\plsharevme\tvbox-gateway\xhamster_gateway.py`，由 `start-xhamster.cmd` 守护）：
