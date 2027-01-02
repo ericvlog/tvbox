@@ -5,6 +5,7 @@
 按 FongMi SiteApi 对 type 1 站点的真实请求顺序敲一遍：
   首页(无参) -> 稍后观看 / 收藏视频 -> 收藏播放列表(海报卡 + folder 行, tab 不带 type_flag)
   -> filters 排序条 (f={"sort":...}) -> 进播放列表三种排序翻页
+  -> 13 个浏览页 tab（cat/tag 六种排序 + 翻页；flat 三页无排序只翻页）
   -> 搜索 -> 详情(多清晰度) -> /play Range 206 -> 封面 /img
 """
 import json
@@ -54,15 +55,29 @@ ids = [c.get("type_id") for c in classes]
 filters = home.get("filters") or {}
 print("  classes=%d list=%d dt=%.2fs" % (len(classes), len(home.get("list") or []), dt))
 print("  class:", " | ".join("%s%s" % (c["type_name"], "(F)" if c.get("type_flag") == "1" else "") for c in classes))
-check("class 三项且 type_id 唯一", len(classes) == 3 and len(set(ids)) == 3 and all(isinstance(i, str) and i for i in ids))
+check("class 16 项(3 账号 + 13 浏览页)且 type_id 唯一", len(classes) == 16 and len(set(ids)) == 16 and all(isinstance(i, str) and i for i in ids))
 check("class type_name 非空", all(c.get("type_name") for c in classes))
 check("没有 tab 带 type_flag=1 (目录用行内 vod_tag=folder, 不用 folder tab)",
       [c["type_id"] for c in classes if c.get("type_flag") == "1"] == [])
 fv = filters.get("favourite-playlists") or []
 sort_vals = [v.get("v") for f in fv if f.get("key") == "sort" for v in (f.get("value") or [])]
-check("filters 只给 favourite-playlists 带 sort(newest/oldest/views)",
-      list(filters.keys()) == ["favourite-playlists"] and sort_vals == ["newest", "oldest", "views"],
+check("favourite-playlists 带 sort(newest/oldest/views)",
+      sort_vals == ["newest", "oldest", "views"],
       json.dumps(filters, ensure_ascii=False)[:120])
+browse_cat = [c["type_id"] for c in classes if c["type_id"].startswith("cat:")]
+browse_tag = [c["type_id"] for c in classes if c["type_id"].startswith("tag:")]
+browse_flat = [c["type_id"] for c in classes if c["type_id"].startswith("page:")]
+check("浏览页 13 个: cat 7 + tag 3 + flat 3", len(browse_cat) == 7 and len(browse_tag) == 3 and len(browse_flat) == 3,
+      "%s / %s / %s" % (browse_cat, browse_tag, browse_flat))
+want_sort = ["recent", "top-weekly", "top-monthly", "most-viewed", "top-rated", "longest"]
+check("cat/tag 每个 tab 都带 6 个排序 (recent 默认)",
+      all([v.get("v") for f in (filters.get(t) or []) if f.get("key") == "sort" for v in (f.get("value") or [])] == want_sort
+          and any(f.get("init") == "recent" for f in (filters.get(t) or [])) for t in browse_cat + browse_tag))
+check("flat 三页不下发排序 (上游无排序入口)",
+      all(t not in filters for t in browse_flat))
+check("filters 键 = favourite-playlists + cat/tag 浏览页",
+      set(filters.keys()) == {"favourite-playlists"} | set(browse_cat) | set(browse_tag),
+      str(sorted(filters.keys())))
 lst = home.get("list") or []
 check("首页 list 非空", len(lst) >= 10, "%d 条" % len(lst))
 check("list 项字段完整 (vod_id/vod_name/vod_pic/vod_remarks)", all(x.get("vod_id") and x.get("vod_name") and x.get("vod_pic") and x.get("vod_remarks") for x in lst))
@@ -109,8 +124,10 @@ if folders:
         first_of[sv] = rows_s[0]["vod_id"] if rows_s else ""
         check("播放列表 sort=%s 出视频" % sv, len(rows_s) >= 10, "%.2fs %d 条" % (dtS, len(rows_s)))
     check("newest 与默认顺序一致", first_of["newest"] == r1[0]["vod_id"] if r1 else False)
-    check("oldest / views 与 newest 首条不同",
-          len({first_of.get("newest"), first_of.get("oldest"), first_of.get("views")}) == 3)
+    # 上游按数据排序：多数视频时 newest/views 首条可能恰好是同一部大热片 → 只要求 oldest 与 newest 不同、三者不全同
+    print("  playlist first:", {k: v[-34:] for k, v in first_of.items()})
+    check("oldest 与 newest 首条不同，三种排序不全相同",
+          first_of["oldest"] != first_of["newest"] and len({first_of.get("newest"), first_of.get("oldest"), first_of.get("views")}) >= 2)
     # oldest / views 翻页不重复
     for sv in ("oldest", "views"):
         a, _ = get_json({"ac": "detail", "t": fid, "pg": "1", "f": json.dumps({"sort": sv})})
@@ -124,6 +141,41 @@ if folders:
     check("非法 sort 回退 newest", bool(rb) and rb[0]["vod_id"] == first_of["newest"])
     if r1:
         print("  pl[0]:", r1[0]["vod_name"][:50], "|", r1[0]["vod_remarks"])
+
+print("== 3b. 13 个浏览页 tab（排序 + 翻页）")
+first_vid = lambda j: next((x["vod_id"] for x in (j.get("list") or []) if x["vod_id"].startswith("http")), "")
+for t in browse_cat + browse_tag + browse_flat:
+    j, dt0 = get_json({"ac": "list", "t": t, "pg": "1"})
+    rows0 = [x for x in (j.get("list") or []) if x["vod_id"].startswith("http")]
+    check("%s 默认出视频" % t, len(rows0) >= 20, "%.2fs %d 条" % (dt0, len(rows0)))
+    if not rows0:
+        continue
+    f0 = first_vid(j)
+    if t in browse_flat:
+        j2, dt2 = get_json({"ac": "list", "t": t, "pg": "2"})
+        r2 = {x["vod_id"] for x in (j2.get("list") or [])}
+        check("%s p2 与 p1 不重复" % t, len(r2) >= 20 and f0 not in r2, "%.2fs %d 条" % (dt2, len(r2)))
+        continue
+    firsts = {"recent": f0}
+    for sv in want_sort[1:]:
+        js, dts = get_json({"ac": "list", "t": t, "pg": "1", "f": json.dumps({"sort": sv})})
+        rs = [x for x in (js.get("list") or []) if x["vod_id"].startswith("http")]
+        firsts[sv] = first_vid(js)
+        check("%s sort=%s 出视频" % (t, sv), len(rs) >= 20, "%.2fs %d 条" % (dts, len(rs)))
+    # 上游是真实数据排序（most-viewed/top-rated 常共享头部片，top-weekly/top-monthly 也会重合；
+    # japanese 这类小组甚至 4 档共享同一部大热片）→ 只要求至少 3 种不同首条，且 recent / top-weekly / longest 三档首条互不相同
+    check("%s 六种排序至少 3 种不同首条且 recent/weekly/longest 互不相同" % t,
+          len(set(firsts.values())) >= 3 and len({firsts["recent"], firsts["top-weekly"], firsts["longest"]}) == 3,
+          str({k: v[-28:] for k, v in firsts.items()}))
+    # 非法 sort 回退默认
+    jb, _ = get_json({"ac": "list", "t": t, "pg": "1", "f": json.dumps({"sort": "bogus"})})
+    check("%s 非法 sort 回退 recent" % t, first_vid(jb) == f0)
+    # 排序 + 翻页：p2 与 p1 不重复（上游分页有少量重叠，这里只要求首条不同、p2 非空）
+    js2, dts2 = get_json({"ac": "list", "t": t, "pg": "2", "f": json.dumps({"sort": "top-weekly"})})
+    r2 = [x for x in (js2.get("list") or []) if x["vod_id"].startswith("http")]
+    check("%s top-weekly p2 出视频且首条不同" % t, len(r2) >= 20 and first_vid(js2) not in (f0, firsts["top-weekly"]),
+          "%.2fs %d 条" % (dts2, len(r2)))
+    print("  %-22s recent=%s top-weekly=%s" % (t, f0[-34:], firsts["top-weekly"][-34:]))
 
 print("== 4. 搜索")
 for wd in ("lesbian",):

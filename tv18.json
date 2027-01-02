@@ -5,6 +5,20 @@
   "warningText": "禁止任何商业用途，仅限个人学习爬虫原理使用。",
   "sites": [
     {
+      "key": "eporner/嗷",
+      "name": "🔍Eporner[网关直连]",
+      "type": 1,
+      "api": "http://192.168.1.12:8088/api.php/provide/vod/",
+      "searchable": 1,
+      "quickSearch": 1,
+      "filterable": 0,
+      "changeable": 0,
+      "style": {
+        "type": "rect",
+        "ratio": 1.6
+      }
+    },
+    {
       "key": "Xhamster/嗷",
       "name": "🔍xHamster[网关直连]",
       "type": 1,
@@ -998,20 +1012,6 @@
       "name": "🔍神秘影院[py][免翻]",
       "type": 3,
       "api": "https://raw.githubusercontent.com/ericvlog/tvbox/main/resources/tv/py/%E7%A5%9E%E7%A7%98%E5%BD%B1%E9%99%A2.py",
-      "searchable": 1,
-      "quickSearch": 1,
-      "filterable": 0,
-      "changeable": 0,
-      "style": {
-        "type": "rect",
-        "ratio": 1.6
-      }
-    },
-    {
-      "key": "eporner/嗷",
-      "name": "🔍Eporner[网关直连]",
-      "type": 1,
-      "api": "http://192.168.1.12:8088/api.php/provide/vod/",
       "searchable": 1,
       "quickSearch": 1,
       "filterable": 0,

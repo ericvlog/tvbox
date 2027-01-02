@@ -19,8 +19,17 @@ profile=%TEMP%\\eporner-login-profile）上，在页面内同源 fetch 那些页
       favourite-playlists   收藏播放列表（海报卡 + vod_tag=folder 行；**不要**给 tab 加 type_flag=1）
       pl:<path>             某个播放列表内的视频（点击 folder 行后由客户端带回来；
                             支持筛选 f={"sort":"newest|oldest|views"} → 上游 ?sort=）
-  筛选条（filters，key=tab type_id）：只有 favourite-playlists 带 sort（newest/oldest/views），
-  内页 pl:<path> 由 FongMi 从父 tab 继承筛选条。
+      page:/cat:/tag: 前缀   13 个浏览页（见 BROWSE_PAGES 表），都在 class 里各占一个 tab：
+                              cat/tag 页上游有 6 种排序 → filters 下发 sort（recent/top-weekly/
+                              top-monthly/most-viewed/top-rated/longest）；
+                              flat 页（best-videos / country-top / recommendations）上游没有排序入口
+                              → 不下发 filters，只给默认顺序 + 分页
+  上游 URL 规则（2027-01-03 实测）：
+      cat 页：/cat/<slug>[/PROD-home]/SORT-<slug>/<pg>/     （SORT- 前缀，pg 在排序段之后）
+      tag 页：/tag/<slug>/<pg>/<sort>/                     （无前缀，pg 在排序段之前；写在后面会回到 p1）
+      flat 页：<path><pg>/                                  （任何排序段/参数都被上游忽略，逐条 data-id 相同）
+  筛选条（filters，key=tab type_id）：favourite-playlists 带 sort（newest/oldest/views），
+  内页 pl:<path> 由 FongMi 从父 tab 继承筛选条；cat/tag 浏览页各自带 sort（6 个值）。
    /play/<name>.mp4?u=       CDN 播放代理（Range）
   /img?u=                  封面代理
 """
@@ -40,7 +49,7 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VER = "v1.1"
+VER = "v1.2"
 SITE = "https://www.eporner.com"
 PROFILE = os.path.join(tempfile.gettempdir(), "eporner-login-profile")
 CDP_PORT = 9339
@@ -72,6 +81,39 @@ CATS = [
 # 排序选项（收藏播放列表内页上游 nav.pf-sort 实测支持三种；值 = 上游 ?sort= 参数，newest 是默认不带参）
 SORT_OPTS = [("newest", "最新添加"), ("oldest", "最早添加"), ("views", "最多浏览")]
 SORT_VALUES = {v for v, _ in SORT_OPTS}
+
+# 浏览页排序（cat/tag 上游实测支持六种；值 = 上游 slug，recent 是默认不带段）
+PAGE_SORT_OPTS = [
+    ("recent", "Most recent"),
+    ("top-weekly", "Weekly Top"),
+    ("top-monthly", "Monthly Top"),
+    ("most-viewed", "Most viewed"),
+    ("top-rated", "Top rated"),
+    ("longest", "Longest"),
+]
+PAGE_SORT_VALUES = {v for v, _ in PAGE_SORT_OPTS}
+
+# 浏览页 tab（type_id, 显示名, 上游基础路径, 类型）
+#   cat/tag：上游有排序条 → filters 下发 PAGE_SORT_OPTS 六个值
+#   flat：/best-videos/、/country-top/my/、/recommendations/ 上游没有任何排序入口，
+#         SORT-*/?sort=/?order=/?period= 等全试过，返回的视频 data-id 与默认页逐条相同 →
+#         不下发排序下拉（上游不支持的排序不发），只保留默认顺序 + 分页
+BROWSE_PAGES = [
+    {"tid": "page:best-videos", "name": "最佳视频", "path": "/best-videos/", "kind": "flat"},
+    {"tid": "page:country-top-my", "name": "马来西亚热门", "path": "/country-top/my/", "kind": "flat"},
+    {"tid": "page:recommendations", "name": "为你推荐", "path": "/recommendations/", "kind": "flat"},
+    {"tid": "cat:indonesia", "name": "印度尼西亚", "path": "/cat/indonesia/PROD-home/", "kind": "cat"},
+    {"tid": "cat:pinay", "name": "菲律宾 Pinay", "path": "/cat/pinay/", "kind": "cat"},
+    {"tid": "cat:webcam", "name": "摄像头 Webcam", "path": "/cat/webcam/", "kind": "cat"},
+    {"tid": "cat:vintage", "name": "复古 Vintage", "path": "/cat/vintage/PROD-home/", "kind": "cat"},
+    {"tid": "cat:asian", "name": "亚洲 Asian", "path": "/cat/asian/", "kind": "cat"},
+    {"tid": "tag:asian-homemade", "name": "亚洲自拍 Asian Homemade", "path": "/tag/asian-homemade/", "kind": "tag"},
+    {"tid": "tag:chinese-cam-girl", "name": "中国直播女 Chinese Cam", "path": "/tag/chinese-cam-girl/", "kind": "tag"},
+    {"tid": "tag:chinese", "name": "中国 Chinese", "path": "/tag/chinese/", "kind": "tag"},
+    {"tid": "cat:squirt", "name": "潮吹 Squirt", "path": "/cat/squirt/", "kind": "cat"},
+    {"tid": "cat:japanese", "name": "日本 Japanese", "path": "/cat/japanese/", "kind": "cat"},
+]
+BROWSE_BY_TID = {b["tid"]: b for b in BROWSE_PAGES}
 
 
 def log(*parts):
@@ -649,15 +691,25 @@ def facade_classes():
         if flag:
             d["type_flag"] = flag
         out.append(d)
+    for b in BROWSE_PAGES:
+        out.append({"type_id": b["tid"], "type_name": b["name"]})
     return out
 
 
 def facade_filters(classes=None):
     """TVBox 筛选条（type 1 站点）：客户端选完以 f={"sort":"views"} 带回来（见 FongMi SiteApi.categoryContent）。
-    只有收藏播放列表内页上游有排序（Newest added / Oldest added / Most viewed）；收藏页本身上游不支持排序，
-    筛选条挂在该 tab 下是为了让客户端把 sort 默认值/选项继承给子页 pl:<path>（FongMi TypeFragment.getFilter）。"""
+    - favourite-playlists：收藏播放列表内页上游有排序（Newest added / Oldest added / Most viewed）；收藏页本身
+      不支持排序，筛选条挂在该 tab 下是为了让客户端把 sort 默认值/选项继承给子页 pl:<path>
+      （FongMi TypeFragment.getFilter）。
+    - cat/tag 浏览页：上游有六种排序 → 每个 tab 带一份 sort 下拉。
+    - flat 浏览页：上游没有排序入口 → 不下发（发了也只是假选项）。"""
     sort_v = [{"n": n, "v": v} for v, n in SORT_OPTS]
-    return {"favourite-playlists": [{"key": "sort", "name": "排序", "init": "newest", "value": sort_v}]}
+    out = {"favourite-playlists": [{"key": "sort", "name": "排序", "init": "newest", "value": sort_v}]}
+    page_sort_v = [{"n": n, "v": v} for v, n in PAGE_SORT_OPTS]
+    for b in BROWSE_PAGES:
+        if b["kind"] in ("cat", "tag"):
+            out[b["tid"]] = [{"key": "sort", "name": "排序", "init": "recent", "value": page_sort_v}]
+    return out
 
 
 def _list_path(kind, pg):
@@ -678,6 +730,12 @@ def facade_category(tid, pg, host, sort=""):
         pg = max(1, int(pg or 1))
     except Exception:
         pg = 1
+    b = BROWSE_BY_TID.get(tid)
+    if b:
+        path = _browse_path(b, pg, sort)
+        raw = BROWSER.list_rows(path)
+        rows = [r for r in (to_video_row(x, host) for x in raw) if r]
+        return rows, 999
     if sort not in SORT_VALUES:
         sort = ""
     if tid == "favourite-playlists":
@@ -704,6 +762,18 @@ def facade_category(tid, pg, host, sort=""):
         raw = BROWSER.list_rows(_list_path("watch-later", pg))
     rows = [r for r in (to_video_row(x, host) for x in raw) if r]
     return rows, 99
+
+
+def _browse_path(b, pg, sort):
+    """按上游实测规则拼浏览页 URL（不要在 tag 页把页码写在排序段后面）。"""
+    base = b["path"]
+    kind = b["kind"]
+    if kind == "flat":
+        return base if pg <= 1 else base + "%d/" % pg
+    s = sort if (sort in PAGE_SORT_VALUES and sort != "recent") else ""
+    if kind == "cat":
+        return base + ("SORT-%s/" % s if s else "") + ("%d/" % pg if pg > 1 else "")
+    return base + ("%d/" % pg if pg > 1 else "") + ("%s/" % s if s else "")
 
 
 def facade_search(wd, pg, host):
@@ -908,8 +978,7 @@ class Handler(BaseHTTPRequestHandler):
                 v = v.get("v") or v.get("value")
             if not isinstance(v, str):
                 v = one("sort")
-            v = (v or "").strip()
-            return v if v in SORT_VALUES else ""
+            return (v or "").strip()
 
         def pack(rows, page, last, classes, code=1, msg="数据列表"):
             out = {"code": code, "msg": msg, "page": page, "pagecount": max(1, last),
